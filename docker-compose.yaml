@@ -5,9 +5,11 @@ services:
       dockerfile: Dockerfile
     container_name: mcp-weather
     ports:
-      # Override with MCP_PUBLISHED_PORT if 28001 is already taken on the host
-      # (e.g. by an SSH tunnel to another instance).
-      - "${MCP_PUBLISHED_PORT:-28001}:8000"
+      # Bound to loopback by default: this proxy consumes paid API quota and has
+      # no authentication of its own, so it should not be reachable from the
+      # network unless explicitly asked for. Set MCP_PUBLISHED_HOST=0.0.0.0 to
+      # expose it, and MCP_PUBLISHED_PORT if 28001 is already taken.
+      - "${MCP_PUBLISHED_HOST:-127.0.0.1}:${MCP_PUBLISHED_PORT:-28001}:8000"
     env_file:
       - path: .env
         required: true

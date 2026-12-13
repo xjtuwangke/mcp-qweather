@@ -160,7 +160,7 @@ async def main():
 asyncio.run(main())
 ```
 
-> **注意**: 如果使用 `docker-compose.yaml` 部署，主机端口为 **28001**，连接地址应为 `http://localhost:28001/mcp`。
+> **注意**: 如果使用 `docker-compose.yaml` 部署，主机端口为 **28001**，连接地址应为 `http://127.0.0.1:28001/mcp`（仅回环，外部需 SSH 隧道）。
 
 ---
 
@@ -171,7 +171,7 @@ asyncio.run(main())
 | 文件 | 说明 |
 |------|------|
 | `Dockerfile` | 容器镜像构建 (直接运行 venv 内解释器，不在启动时联网重建) |
-| `docker-compose.yaml` | Compose编排 (主机端口28001) |
+| `docker-compose.yaml` | Compose编排 (仅监听 127.0.0.1:28001) |
 | `docker-run.sh` | 快速启动脚本 (主机端口8000) |
 | `.dockerignore` | 镜像构建排除 |
 
@@ -275,7 +275,7 @@ mcp-weather/
 ├── pyproject.toml        # uv项目配置
 ├── uv.lock               # 依赖锁文件
 ├── Dockerfile            # Docker镜像 (HTTP模式)
-├── docker-compose.yaml   # Compose编排 (主机端口28001)
+├── docker-compose.yaml   # Compose编排 (仅监听 127.0.0.1:28001)
 ├── docker-run.sh         # 快速启动脚本 (主机端口8000)
 ├── .dockerignore         # 镜像构建排除
 ├── .env.example          # 环境变量模板

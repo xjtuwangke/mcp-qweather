@@ -6,7 +6,7 @@ A **Weather MCP (Model Context Protocol) Server** built with **FastMCP** that wr
 
 - **Language**: Python 3.15+ (uv-managed; `.python-version` pins 3.15)
 - **Package manager**: uv
-- **Framework**: FastMCP (pinned to `>=3,<4`)
+- **Framework**: FastMCP (pinned to `>=4.2,<5`)
 - **License**: MIT
 
 ## Project Structure
@@ -38,7 +38,7 @@ A **Weather MCP (Model Context Protocol) Server** built with **FastMCP** that wr
 ├── .github/workflows/ci.yml     # CI: lint + offline unit tests, optional integration job
 ├── .dockerignore                # Docker build exclusions
 ├── Dockerfile                   # Python 3.15-alpine (uv image), HTTP mode
-├── docker-compose.yaml          # Port 28001:8000, secret mount, .env
+├── docker-compose.yaml          # 127.0.0.1:28001 -> 8000 (loopback only), secret mount, .env
 ├── docker-run.sh                # Bash deploy script
 ├── .env.example                 # Environment variable template
 └── .gitignore                   # Excludes __pycache__, .venv, .env, private keys
@@ -143,6 +143,7 @@ Credentials are **not** validated at import time (so offline tests work), but
 | `MCP_HOST` | `host` | No | `127.0.0.1` |
 | `MCP_PORT` | `port` | No | `8000` |
 | `MCP_CACHE_TTL` | `cache_ttl` | No | `300` (seconds, 0 disables) |
+| `MCP_PUBLISHED_HOST` | compose-only | No | `127.0.0.1` |
 | `MCP_PUBLISHED_PORT` | compose-only | No | `28001` (host port) |
 
 ### Server Composition (`server.py`)
@@ -244,7 +245,7 @@ The following do NOT require pre-commit checks (they don't involve code changes)
 
 | Package | Purpose |
 |---------|---------|
-| `fastmcp` | MCP server framework (pinned `>=3,<4`) |
+| `fastmcp` | MCP server framework (pinned `>=4.2,<5`) |
 | `httpx` | Async HTTP client for QWeather API (shared instance with connection pool) |
 | `cryptography` | Ed25519 private key loading and signing |
 | `pydantic-settings` | .env-based configuration |
