@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "Weather forecast MCP server using QWeather API"
 requires-python = ">=3.15"
 dependencies = [
-    "fastmcp>=3.0.0,<4",
+    "fastmcp>=4.2,<5",
     "httpx",
     "PyJWT>=2.8.0",
     "cryptography",

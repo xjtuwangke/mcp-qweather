@@ -67,13 +67,25 @@ async def test_all_expected_tools_are_registered(client):
     }
 
 
+def _field(tool, name: str):
+    """Read a wire field by whichever name this FastMCP/MCP-SDK version uses.
+
+    MCP SDK v2 renamed ``inputSchema``/``outputSchema`` to
+    ``input_schema``/``output_schema``; the old names emit a deprecation
+    warning, so prefer the new one and fall back for FastMCP 3.x.
+    """
+    return getattr(tool, name, None) or getattr(
+        tool, {"input_schema": "inputSchema", "output_schema": "outputSchema"}[name]
+    )
+
+
 async def test_tools_declare_enums_and_output_schemas(client):
     for tool in await client.list_tools():
-        assert tool.outputSchema is not None, f"{tool.name} has no output schema"
+        assert _field(tool, "output_schema") is not None, f"{tool.name} has no output schema"
     by_name = {tool.name: tool for tool in await client.list_tools()}
-    days = by_name["weather_daily"].inputSchema["properties"]["days"]
+    days = _field(by_name["weather_daily"], "input_schema")["properties"]["days"]
     assert days["enum"] == ["3d", "7d", "10d", "15d", "30d"]
-    hours = by_name["weather_hourly"].inputSchema["properties"]["hours"]
+    hours = _field(by_name["weather_hourly"], "input_schema")["properties"]["hours"]
     assert hours["enum"] == ["24h", "72h", "168h"]
 
 
