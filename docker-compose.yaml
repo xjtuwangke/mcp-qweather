@@ -5,17 +5,28 @@ services:
       dockerfile: Dockerfile
     container_name: mcp-weather
     ports:
-      - "28001:8000"
+      # Override with MCP_PUBLISHED_PORT if 28001 is already taken on the host
+      # (e.g. by an SSH tunnel to another instance).
+      - "${MCP_PUBLISHED_PORT:-28001}:8000"
     env_file:
       - path: .env
         required: true
     environment:
+      # Must match the mount below: the image does not ship keys/*.pem.
       - PRIVATE_KEY_PATH=/run/secrets/private_key.pem
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8000
       - TZ=${TZ:-Asia/Shanghai}
     volumes:
       - ./keys/ed25519-private.pem:/run/secrets/private_key.pem:ro
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(5); s.connect(('localhost',8000)); s.close()"]
+      # Same HTTP probe as the Dockerfile: a bare TCP connect reports healthy
+      # even when the app has not finished starting.
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/.well-known/health')"
       interval: 30s
       timeout: 10s
       retries: 3

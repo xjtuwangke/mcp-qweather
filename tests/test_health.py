@@ -1,49 +1,78 @@
 #!/usr/bin/env python3
-"""
-Health check test - runs independently since it requires HTTP server.
-Run: uv run python tests/test_health.py
+"""Health endpoint test.
+
+The health route only exists in HTTP mode, so this starts the server itself on a
+free port instead of assuming one is already running.
+
+Run: uv run pytest -m integration tests/test_health.py
 """
 
-import asyncio
-import sys
+from __future__ import annotations
+
 import os
+import socket
+import subprocess
+import sys
+import time
+
 import httpx
+import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+pytestmark = pytest.mark.integration
 
-from conftest import TestResult
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-async def run_health_test():
-    results = []
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
-    print("=" * 60)
-    print("HEALTH CHECK TEST")
-    print("=" * 60)
 
+@pytest.fixture(scope="module")
+def server():
+    port = _free_port()
+    env = {
+        **os.environ,
+        "MCP_HOST": "127.0.0.1",
+        "MCP_PORT": str(port),
+    }
+    process = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "server.py")],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base_url = f"http://127.0.0.1:{port}"
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.get("http://localhost:8000/.well-known/health", timeout=10.0)
-            if response.status_code == 200 and response.json().get("status") == "ok":
-                results.append(TestResult("health check GET /.well-known/health", True))
-                print("\n[PASS] health check GET /.well-known/health")
-            else:
-                results.append(TestResult("health check GET /.well-known/health", False, f"status={response.status_code}"))
-                print(f"\n[FAIL] health check GET /.well-known/health - status={response.status_code}")
-    except Exception as e:
-        results.append(TestResult("health check GET /.well-known/health", False, str(e)[:100]))
-        print(f"\n[FAIL] health check GET /.well-known/health - {str(e)[:100]}")
-
-    print("\n" + "=" * 60)
-    if results[0].passed:
-        print("HEALTH CHECK PASSED!")
-    else:
-        print("HEALTH CHECK FAILED!")
-    print("=" * 60)
-
-    return results[0].passed
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                if httpx.get(f"{base_url}/.well-known/health", timeout=1.0).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.3)
+        yield base_url
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
-if __name__ == "__main__":
-    success = asyncio.run(run_health_test())
-    sys.exit(0 if success else 1)
+def test_health_endpoint(server):
+    response = httpx.get(f"{server}/.well-known/health", timeout=10.0)
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_mcp_endpoint_serves_tools(server):
+    from fastmcp import Client
+
+    async def list_tools():
+        async with Client(f"{server}/mcp") as client:
+            return await client.list_tools()
+
+    import asyncio
+
+    tools = asyncio.run(list_tools())
+    assert len(tools) == 16

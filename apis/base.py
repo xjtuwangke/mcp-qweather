@@ -1,36 +1,46 @@
+"""QWeather API base client: JWT authentication, HTTP handling, validators.
+
+Validation helpers are pure functions that either raise ``ValueError`` with an
+actionable message or return a *normalized* value. Callers must always use the
+return value — that is what makes normalization (coordinate rounding, language
+aliases) take effect.
+"""
+
+from __future__ import annotations
+
 import asyncio
-from datetime import datetime
-import httpx
-import time
 import logging
 import re
+import time
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
+import httpx
 import jwt
 
-from config import settings
+from config import require_credentials, settings
 
 logger = logging.getLogger(__name__)
 
 
 class QWeatherAPIError(Exception):
-    """Exception raised when QWeather API returns an error code.
+    """Exception raised when the QWeather API returns an error.
 
     References:
         https://dev.qweather.com/docs/resource/error-code/
     """
 
-    def __init__(self, code: str, message: Optional[str] = None):
+    def __init__(self, code: str, message: str | None = None):
         self.code = code
         self.message = message or self._default_message(code)
-        super().__init__(f"QWeather API error: {self.code} - {self.message}")
+        self.hint = self._hint(code)
+        super().__init__(f"QWeather API error {self.code}: {self.message}{self.hint}")
 
     @staticmethod
     def _default_message(code: str) -> str:
-        # QWeather uses two error code versions (v1 and v2).
-        # v1: code field in response body (200=ok, 204=no data, 400+=error)
-        # v2: HTTP status codes with error object in response body
+        # QWeather uses two error code formats:
+        # v1: a ``code`` field in the body (200=ok, 204=no data, 400+=error)
+        # v2: HTTP status codes with an ``error`` object in the body
         # See: https://dev.qweather.com/docs/resource/error-code/
         error_messages = {
             "200": "Request successful",
@@ -45,45 +55,90 @@ class QWeatherAPIError(Exception):
         }
         return error_messages.get(code, f"Unknown error (code: {code})")
 
+    @staticmethod
+    def _hint(code: str) -> str:
+        """Actionable next step for the agent, empty when there is nothing useful to add."""
+        hints = {
+            "204": " — return an empty result to the user instead of retrying.",
+            "400": " — verify the location value; do not retry the same request unchanged.",
+            "401": " — this is a server-side credential problem; tell the user to check "
+                   "QWEATHER_KEY_ID / QWEATHER_PROJECT_ID / the private key.",
+            "402": " — the account quota is exhausted; tell the user. Do not retry.",
+            "403": " — the account lacks permission or credit; tell the user. Do not retry.",
+            "404": " — the location or endpoint does not exist; try city_lookup to resolve it.",
+            "429": " — stop calling this tool, report the rate limit to the user, and retry later.",
+        }
+        return hints.get(code, "")
+
 
 QWEATHER_VALID_DAYS = ("3d", "7d", "10d", "15d", "30d")
 QWEATHER_VALID_HOURS = ("24h", "72h", "168h")
-QWEATHER_VALID_GRID_DAYS = ("3d", "7d")
-QWEATHER_VALID_GRID_HOURS = ("24h", "72h")
 QWEATHER_VALID_INDICES_DAYS = ("1d", "3d")
+
+# New v1 weather API takes integer day/hour counts. Upstream caps are 10 days and
+# 240 hours, but 15d/30d daily and 168h hourly are kept working for callers that
+# already pass the legacy v7 spellings.
+QWEATHER_DAILY_LIMIT = 30
+QWEATHER_HOURLY_LIMIT = 240
+
+LANG_ALIASES = {
+    "zh": "zh",
+    "zh-hans": "zh",
+    "zh-cn": "zh",
+    "zh-sg": "zh",
+    "zh-hant": "zh",
+    "zh-tw": "zh",
+    "zh-hk": "zh",
+    "en": "en",
+    "en-us": "en",
+    "en-gb": "en",
+}
 
 LOCATION_ID_DOC = (
     "LocationID (unique place identifier, e.g. '101010100' for Beijing, "
-    "obtained from city_lookup tool). "
+    "obtained from city_lookup tool)."
 )
 
 COORDINATES_DOC = (
-    "Coordinates in longitude,latitude format (decimal, up to 2 decimal places, e.g. '116.41,39.92'). "
+    "Coordinates in longitude,latitude format (decimal, up to 2 decimal places, "
+    "e.g. '116.41,39.92')."
 )
 
 ADM_DOC = (
     "Upper administrative district (adm1=province/state, adm2=city). "
-    "Example: 'Beijing', 'Guangdong', 'Shaanxi'. "
-    "Note: QWeather's admin levels may not match actual administrative divisions. "
+    "Example: 'Beijing', 'Guangdong', 'Shaanxi'."
 )
 
-RANGE_DOC = (
-    "Country code (ISO 3166 alpha-2). Example: 'cn', 'us', 'jp'. "
-)
+RANGE_DOC = "Country code (ISO 3166 alpha-2). Example: 'cn', 'us', 'jp'."
 
 
-def validate_lang(lang: Optional[str] = None) -> Optional[str]:
-    """Validate and normalize language parameter."""
-    if lang is None:
+# ---------------------------------------------------------------------------
+# Validators — each returns the normalized value the caller must use.
+# ---------------------------------------------------------------------------
+
+
+def validate_lang(lang: str | None = None) -> str | None:
+    """Normalize a language tag to 'zh' or 'en'.
+
+    An unknown language raises instead of silently falling back to English,
+    which used to make a typo look like an empty/English response.
+    """
+    if lang is None or lang == "":
         return None
-    lang_lower = lang.lower()
-    if lang_lower in ("zh-hans", "zh-hant", "zh"):
-        return "zh"
-    return "en"
+    normalized = lang.strip().lower()
+    if normalized not in LANG_ALIASES:
+        raise ValueError(
+            f"Unsupported language '{lang}'. Use 'zh' (Chinese) or 'en' (English)."
+        )
+    return LANG_ALIASES[normalized]
 
 
 def validate_coordinates(value: str) -> tuple[float, float]:
-    """Validate coordinates in 'lon,lat' format. Returns (lon, lat) rounded to 2 decimal places."""
+    """Validate 'lon,lat' and return it rounded to 2 decimals (QWeather's maximum)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid coordinates: expected a 'lon,lat' string, got {type(value).__name__}"
+        )
     pattern = r"^(-?\d{1,3}(?:\.\d*)?),(-?\d{1,2}(?:\.\d*)?)$"
     match = re.match(pattern, value.strip())
     if not match:
@@ -98,48 +153,59 @@ def validate_coordinates(value: str) -> tuple[float, float]:
     return lon, lat
 
 
+def normalize_coordinates(value: str) -> str:
+    """Validate coordinates and return the canonical 'lon,lat' string."""
+    lon, lat = validate_coordinates(value)
+    return f"{lon},{lat}"
+
+
 def validate_location_id(value: str) -> str:
-    """Validate LocationID - numeric or alphanumeric (e.g. '101010100', 'P53763', '10101010007A')."""
-    if not value or not re.match(r"^[A-Za-z0-9]+$", value.strip()):
-        raise ValueError(f"Invalid LocationID: '{value}'. Expected alphanumeric ID (e.g. '101010100', 'P53763')")
+    """Validate a LocationID (alphanumeric, e.g. '101010100', 'P53763')."""
+    if not value or not isinstance(value, str) or not re.match(r"^[A-Za-z0-9]+$", value.strip()):
+        raise ValueError(
+            f"Invalid LocationID: '{value}'. Expected an alphanumeric ID "
+            "(e.g. '101010100', 'P53763'). Use city_lookup to resolve it."
+        )
     return value.strip()
 
 
 def validate_country_code(value: str) -> str:
-    """Validate ISO 3166 alpha-2 country code."""
+    """Validate an ISO 3166 alpha-2 country code."""
     if not re.match(r"^[A-Za-z]{2}$", value.strip()):
-        raise ValueError(f"Invalid country code: '{value}'. Expected ISO 3166 alpha-2 code (e.g. 'cn', 'us', 'jp')")
+        raise ValueError(
+            f"Invalid country code: '{value}'. Expected ISO 3166 alpha-2 code (e.g. 'cn', 'us', 'jp')"
+        )
     return value.strip().lower()
 
 
 def validate_days(value: str, valid: tuple = QWEATHER_VALID_DAYS) -> str:
-    """Validate forecast days parameter."""
+    """Validate a forecast-days token such as '7d'."""
     if value not in valid:
         raise ValueError(f"Invalid days value: '{value}'. Must be one of {valid}")
     return value
 
 
 def validate_hours(value: str, valid: tuple = QWEATHER_VALID_HOURS) -> str:
-    """Validate forecast hours parameter."""
+    """Validate a forecast-hours token such as '24h'."""
     if value not in valid:
         raise ValueError(f"Invalid hours value: '{value}'. Must be one of {valid}")
     return value
 
 
 def validate_date(value: str) -> str:
-    """Validate date in yyyyMMdd format."""
-    if not re.match(r"^\d{8}$", value):
+    """Validate a date in yyyyMMdd format."""
+    if not re.match(r"^\d{8}$", value or ""):
         raise ValueError(f"Invalid date format: '{value}'. Expected 'yyyyMMdd' (e.g. '20260201')")
     try:
         datetime.strptime(value, "%Y%m%d")
-    except ValueError:
-        raise ValueError(f"Invalid date: '{value}'. Not a valid calendar date")
+    except ValueError as exc:
+        raise ValueError(f"Invalid date: '{value}'. Not a valid calendar date") from exc
     return value
 
 
 def validate_time(value: str) -> str:
-    """Validate time in HHmm format (24-hour)."""
-    if not re.match(r"^\d{4}$", value):
+    """Validate a time in HHmm format (24-hour)."""
+    if not re.match(r"^\d{4}$", value or ""):
         raise ValueError(f"Invalid time format: '{value}'. Expected 'HHmm' (e.g. '1230')")
     hours, minutes = int(value[:2]), int(value[2:])
     if not (0 <= hours <= 23 and 0 <= minutes <= 59):
@@ -148,10 +214,12 @@ def validate_time(value: str) -> str:
 
 
 def validate_timezone(value: str) -> str:
-    """Validate timezone in ±HHmm format."""
+    """Validate a timezone offset in ±HHmm format."""
     match = re.match(r"^([+-])?(\d{4})$", value.strip())
     if not match:
-        raise ValueError(f"Invalid timezone format: '{value}'. Expected '±HHmm' (e.g. '+0800', '-0530')")
+        raise ValueError(
+            f"Invalid timezone format: '{value}'. Expected '±HHmm' (e.g. '+0800', '-0530')"
+        )
     sign = match.group(1)
     digits = match.group(2)
     hours, minutes = int(digits[:2]), int(digits[2:])
@@ -162,22 +230,29 @@ def validate_timezone(value: str) -> str:
     return value.strip()
 
 
-def validate_number(value: int, min_val: int = 1, max_val: int = 20) -> int:
-    """Validate result number parameter."""
+def _validate_int(value: object, label: str, min_val: int, max_val: int, suffix: str = "") -> int:
+    # bool is an int subclass; reject it so True does not silently mean 1.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
     if not (min_val <= value <= max_val):
-        raise ValueError(f"Number must be between {min_val} and {max_val}, got {value}")
+        raise ValueError(f"{label} must be between {min_val}{suffix} and {max_val}{suffix}, got {value}{suffix}")
     return value
+
+
+def validate_number(value: int, min_val: int = 1, max_val: int = 20) -> int:
+    """Validate the result-count parameter."""
+    return _validate_int(value, "Number", min_val, max_val)
 
 
 def validate_radius(value: int, min_val: int = 1, max_val: int = 50) -> int:
-    """Validate search radius in km."""
-    if not (min_val <= value <= max_val):
-        raise ValueError(f"Radius must be between {min_val}km and {max_val}km, got {value}km")
-    return value
+    """Validate the search radius in km."""
+    return _validate_int(value, "Radius", min_val, max_val, "km")
 
 
-def validate_unit(value: str) -> str:
-    """Validate unit system parameter."""
+def validate_unit(value: str | None) -> str | None:
+    """Validate the unit system parameter ('m' metric or 'i' imperial)."""
+    if value is None or value == "":
+        return None
     value_lower = value.lower()
     if value_lower not in ("m", "i"):
         raise ValueError(f"Invalid unit: '{value}'. Must be 'm' (metric) or 'i' (imperial)")
@@ -188,20 +263,20 @@ def validate_altitude(value: float) -> float:
     """Validate altitude in meters."""
     if not (-500 <= value <= 10000):
         raise ValueError(f"Altitude must be between -500m and 10000m, got {value}m")
-    return value
+    return round(value)
 
 
 def is_coordinate_location(value: str) -> bool:
-    """Check if a location value is in coordinate format."""
+    """Return True when the value parses as 'lon,lat' coordinates."""
     try:
         validate_coordinates(value)
         return True
-    except ValueError:
+    except (ValueError, TypeError):
         return False
 
 
 def validate_latitude(lat: float) -> float:
-    """Validate latitude value, rounded to 2 decimal places."""
+    """Validate latitude, rounded to 2 decimal places."""
     lat_rounded = round(lat, 2)
     if not (-90 <= lat_rounded <= 90):
         raise ValueError(f"Latitude must be between -90 and 90, got {lat}")
@@ -209,23 +284,27 @@ def validate_latitude(lat: float) -> float:
 
 
 def validate_longitude(lon: float) -> float:
-    """Validate longitude value, rounded to 2 decimal places."""
+    """Validate longitude, rounded to 2 decimal places."""
     lon_rounded = round(lon, 2)
     if not (-180 <= lon_rounded <= 180):
         raise ValueError(f"Longitude must be between -180 and 180, got {lon}")
     return lon_rounded
 
 
-class QWeatherAPI:
-    """
-    Base class for QWeather API clients.
-    Provides JWT generation and HTTP request handling.
+# ---------------------------------------------------------------------------
+# Client
+# ---------------------------------------------------------------------------
 
-    Best Practices (implemented):
-      - JWT token cached for 15 min, refreshed before expiry
+
+class QWeatherAPI:
+    """Base class for QWeather API clients.
+
+    Best practices implemented:
+      - One JWT per credential set, cached process-wide for 15 min and refreshed
+        before expiry
       - Gzip compression enabled on all requests
-      - Shared httpx client with connection pooling and timeout
-      - Both v1 and v2 error code formats handled
+      - Shared httpx client with connection pooling and a timeout
+      - Both v1 and v2 error code formats handled, with agent-actionable hints
 
     References:
       https://dev.qweather.com/docs/configuration/authentication/
@@ -234,77 +313,106 @@ class QWeatherAPI:
       https://dev.qweather.com/docs/resource/error-code/
     """
 
-    _jwt_token: str = None
+    # Class-level cache: all API instances share one token and one private key.
+    _jwt_token: str | None = None
     _jwt_expiry: float = 0
+    _private_key = None
 
-    def __init__(self, api_host: str = None):
-        self.api_host = api_host or settings.qweather_api_host
-        self._private_key = None
+    def __init__(self, api_host: str | None = None, *, require_credentials_: bool = True):
+        self.api_host = (api_host or settings.qweather_api_host).rstrip("/")
+        if require_credentials_:
+            require_credentials()
 
     def _load_private_key(self):
-        """Load private key once and cache it."""
-        if self._private_key is None:
+        """Load the Ed25519 private key once per process."""
+        if QWeatherAPI._private_key is None:
             from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
             private_key_bytes = Path(settings.private_key_path).read_bytes()
-            self._private_key = load_pem_private_key(private_key_bytes, password=None)
+            QWeatherAPI._private_key = load_pem_private_key(private_key_bytes, password=None)
+        return QWeatherAPI._private_key
 
     async def generate_jwt(self) -> str:
-        """Generate JWT token for QWeather API authentication.
+        """Generate (or reuse) a JWT for QWeather API authentication.
 
-        Uses EdDSA (Ed25519) signing with PyJWT. Token expires in 15 minutes,
-        cached until 60 seconds before expiry.
+        EdDSA (Ed25519) signing, 15 minute expiry, cached until 60 s before expiry.
 
-        Note: PyJWT automatically adds 'typ: JWT' to the header, which is
-        compliant with QWeather's JWT spec but is a reserved field that may
-        be used for authentication in the future.
+        Note: PyJWT adds ``typ: JWT`` to the header. This is compliant with
+        QWeather's current JWT spec and is a reserved field.
 
         References:
             https://dev.qweather.com/docs/configuration/authentication/#json-web-token
         """
         now = time.time()
-        if self._jwt_token and now < self._jwt_expiry - 60:
-            return self._jwt_token
+        if QWeatherAPI._jwt_token and now < QWeatherAPI._jwt_expiry - 60:
+            return QWeatherAPI._jwt_token
 
-        self._load_private_key()
+        private_key = self._load_private_key()
 
         def _build_token():
             return jwt.encode(
                 {"iat": int(now) - 30, "exp": int(now) + 900, "sub": settings.project_id},
-                self._private_key,
+                private_key,
                 algorithm="EdDSA",
                 headers={"alg": "EdDSA", "kid": settings.key_id},
             )
 
-        self._jwt_token = await asyncio.to_thread(_build_token)
-        self._jwt_expiry = int(now) + 900
-        return self._jwt_token
+        # asyncio.Lock is created lazily: the module may be imported outside a loop.
+        lock = getattr(QWeatherAPI, "_jwt_lock", None)
+        if lock is None:
+            lock = QWeatherAPI._jwt_lock = asyncio.Lock()
+        async with lock:
+            if QWeatherAPI._jwt_token and time.time() < QWeatherAPI._jwt_expiry - 60:
+                return QWeatherAPI._jwt_token
+            QWeatherAPI._jwt_token = await asyncio.to_thread(_build_token)
+            QWeatherAPI._jwt_expiry = int(now) + 900
+        return QWeatherAPI._jwt_token
 
     def _get_http_client(self) -> httpx.AsyncClient:
         from apis import get_shared_http_client
+
         return get_shared_http_client()
 
     async def close(self):
         from apis import close_shared_http_client
+
         await close_shared_http_client()
 
     async def _request(self, path: str, params: dict) -> dict:
         url = f"{self.api_host}{path}"
         token = await self.generate_jwt()
         headers = {"Authorization": f"Bearer {token}"}
-        logger.info(f"GET {url} params={params}")
+        logger.debug("GET %s params=%s", url, params)
         client = self._get_http_client()
-        response = await client.get(url, headers=headers, params=params)
-        response_body = response.text[:1000]
-        logger.info(
-            f"GET {response.request.url} status={response.status_code} "
-            f"body={response_body}"
+        try:
+            response = await client.get(url, headers=headers, params=params)
+        except httpx.TimeoutException as exc:
+            raise QWeatherAPIError(
+                code="timeout",
+                message="the QWeather API did not respond in time",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise QWeatherAPIError(
+                code="network",
+                message=f"could not reach the QWeather API ({exc.__class__.__name__})",
+            ) from exc
+
+        logger.debug(
+            "GET %s status=%s body=%s", response.request.url, response.status_code, response.text[:500]
         )
 
         if response.status_code != 200:
             self._log_error_response(response)
             self._raise_error(response)
 
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise QWeatherAPIError(
+                code=str(response.status_code),
+                message=f"response was not valid JSON: {response.text[:200]}",
+            ) from exc
+
         code = data.get("code", "")
         if code and code != "200":
             detail = data.get("status", data.get("message", str(data)[:200]))
@@ -316,30 +424,23 @@ class QWeatherAPI:
     def _raise_error(response):
         """Raise QWeatherAPIError from an error response.
 
-        Intentionally does NOT retry — per QWeather best practices, blind
-        retries after errors look like DDoS attacks and may cause account
-        suspension. The MCP client should pause and investigate errors.
-
+        Intentionally does NOT retry — per QWeather best practices, blind retries
+        after errors look like DDoS attacks and may cause account suspension.
         See: https://dev.qweather.com/docs/resource/error-code/
         """
-        # Try to extract v2 error format: { "error": { "title", "detail", "status" } }
+        # v2 error format: { "error": { "title", "detail", "status" } }
         try:
             body = response.json()
-            error_obj = body.get("error", {})
-            title = error_obj.get("title", "")
-            detail = error_obj.get("detail", "")
-            if title and detail:
-                raise QWeatherAPIError(
-                    code=str(response.status_code),
-                    message=f"{title}: {detail}",
-                )
-            if title:
-                raise QWeatherAPIError(
-                    code=str(response.status_code),
-                    message=title,
-                )
-        except (ValueError, AttributeError):
-            pass
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            error_obj = body.get("error") or {}
+            if isinstance(error_obj, dict):
+                title = error_obj.get("title", "")
+                detail = error_obj.get("detail", "")
+                if title:
+                    message = f"{title}: {detail}" if detail else title
+                    raise QWeatherAPIError(code=str(response.status_code), message=message)
         raise QWeatherAPIError(
             code=str(response.status_code),
             message=f"HTTP {response.status_code}: {response.text[:200]}",
@@ -347,7 +448,7 @@ class QWeatherAPI:
 
     @staticmethod
     def _log_error_response(response):
-        """Log warning for auth/rate-limit errors that could cause account issues."""
+        """Log a warning for auth/rate-limit errors that could cause account issues."""
         status = response.status_code
         if status == 401:
             logger.warning(

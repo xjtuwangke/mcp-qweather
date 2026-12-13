@@ -1,86 +1,126 @@
+"""QWeather GeoAPI — city and POI search.
+
+Docs: https://dev.qweather.com/docs/api/geoapi/
+"""
+
+from __future__ import annotations
+
 import logging
 
-from apis.base import QWeatherAPI, validate_lang
+from apis.base import (
+    QWeatherAPI,
+    is_coordinate_location,
+    normalize_coordinates,
+    validate_lang,
+    validate_location_id,
+    validate_number,
+    validate_radius,
+)
 
 logger = logging.getLogger(__name__)
 
 
-class GeoAPI(QWeatherAPI):
+def _search_term(value: str) -> str:
+    """Canonicalize a *search* location.
+
+    City search accepts a free-text place name ("Xi'an", "São Paulo"), a
+    LocationID, or coordinates — so a name must NOT be rejected as an invalid ID.
+    Coordinates are still rounded; names are passed through trimmed.
     """
-    QWeather GeoAPI - City search and POI search services.
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("location must be a place name, a LocationID, or 'lon,lat' coordinates")
+    if is_coordinate_location(value):
+        return normalize_coordinates(value)
+    return value.strip()
+
+
+def _location(value: str) -> str:
+    """Canonicalize a location that must be a LocationID or coordinates (POI lookups)."""
+    if is_coordinate_location(value):
+        return normalize_coordinates(value)
+    return validate_location_id(value)
+
+
+def _city_hint(value: str) -> str:
+    """The ``city`` filter accepts a city name or a LocationID."""
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("city filter must not be empty; omit it to search everywhere")
+    return value
+
+
+class GeoAPI(QWeatherAPI):
+    """QWeather GeoAPI — city search and POI search.
+
     Docs: https://dev.qweather.com/docs/api/geoapi/
     """
 
-    async def city_lookup(self, location: str, adm: str = None, range: str = None, number: int = 10, lang: str = None) -> dict:
-        """
-        City search by name or coordinates.
+    async def city_lookup(
+        self,
+        location: str,
+        adm: str = None,
+        range: str = None,
+        number: int = 10,
+        lang: str = None,
+    ) -> dict:
+        """Search cities by name, LocationID or coordinates.
+
         Docs: https://dev.qweather.com/docs/api/geoapi/city-lookup/
-
-        Args:
-            location: City name or coordinates (required). Example: "Beijing", "116.41,39.92"
-            adm: Upper administrative district. Example: "Beijing", "Shaanxi"
-            range: Country code (ISO 3166). Example: "cn", "us", "jp"
-            number: Number of results (1-20, default 10). Example: 5, 10
-            lang: Language. Example: "en", "zh"
-
-        Returns:
-            dict: {"code": "200", "location": [{"name": "Beijing", "id": "101010100", "lat": "39.91", "lon": "116.39", "adm2": "Beijing", "adm1": "Beijing", "country": "China"}]}
         """
-        params = {"location": location}
+        params = {"location": _search_term(location), "number": validate_number(number)}
         if adm:
-            params["adm"] = adm
+            params["adm"] = adm.strip()
         if range:
-            params["range"] = range
-        if number:
-            params["number"] = number
+            from apis.base import validate_country_code
+
+            params["range"] = validate_country_code(range)
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
         return await self._request("/geo/v2/city/lookup", params)
 
-    async def poi_lookup(self, location: str, type: str, city: str = None, number: int = 10, lang: str = None) -> dict:
-        """
-        POI (Points of Interest) search by keyword or coordinates.
+    async def poi_lookup(
+        self,
+        location: str,
+        type: str,
+        city: str = None,
+        number: int = 10,
+        lang: str = None,
+    ) -> dict:
+        """Search points of interest by location.
+
         Docs: https://dev.qweather.com/docs/api/geoapi/poi-lookup/
-
-        Args:
-            location: Location name or coordinates (required). Example: "Beijing", "116.41,39.92"
-            type: POI type (required). Example: "scenic", "TSTA" (tide station), "ARPT" (airport)
-            city: Limit search to specific city. Example: "Beijing", "101010100"
-            number: Number of results (1-20, default 10). Example: 5, 10
-            lang: Language. Example: "en", "zh"
-
-        Returns:
-            dict: {"code": "200", "poi": [{"name": "Beijing Temple", "id": "10101010007A", "lat": "39.94", "lon": "116.41", "type": "scenic", "adm2": "Beijing", "adm1": "Beijing", "country": "China"}]}
         """
-        params = {"location": location, "type": type}
+        params = {
+            "location": _location(location),
+            "type": type,
+            "number": validate_number(number),
+        }
         if city:
-            params["city"] = city
-        if number:
-            params["number"] = number
+            params["city"] = _city_hint(city)
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
         return await self._request("/geo/v2/poi/lookup", params)
 
-    async def poi_range(self, location: str, type: str, radius: int = 5, number: int = 10, lang: str = None) -> dict:
-        """
-        POI search within a radius of specified coordinates.
+    async def poi_range(
+        self,
+        location: str,
+        type: str,
+        radius: int = 5,
+        number: int = 10,
+        lang: str = None,
+    ) -> dict:
+        """Search points of interest within a radius of coordinates.
+
         Docs: https://dev.qweather.com/docs/api/geoapi/poi-range/
-
-        Args:
-            location: Coordinates (required). Example: "116.40528,39.90498" (longitude,latitude)
-            type: POI type (required). Example: "scenic", "TSTA"
-            radius: Search radius in km (1-50, default 5). Example: 5, 10, 20
-            number: Number of results (1-20, default 10). Example: 5, 10
-            lang: Language. Example: "en", "zh"
-
-        Returns:
-            dict: {"code": "200", "poi": [{"name": "Zhongshan Park", "id": "10101010016A", "lat": "39.91", "lon": "116.39", "type": "scenic", "adm2": "Beijing", "adm1": "Beijing", "country": "China"}]}
         """
-        params = {"location": location, "type": type, "radius": radius}
-        if number:
-            params["number"] = number
+        params = {
+            "location": normalize_coordinates(location),
+            "type": type,
+            "radius": validate_radius(radius),
+            "number": validate_number(number),
+        }
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang

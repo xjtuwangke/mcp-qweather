@@ -1,142 +1,303 @@
+"""QWeather Weather API client.
+
+Migrated from the deprecated v7 endpoints (shutdown 2027-08-01) to the current
+weather v1 API. See https://dev.qweather.com/docs/api/weather/
+
+v1 differences handled here:
+  * Location is a lat/lon path pair, so a LocationID is resolved through
+    ``/geo/v2/city/lookup`` first.
+  * Values are nested ``{"value": 31.71, "unit": "°C"}`` objects rather than
+    flat strings, and humidity/cloud cover are 0-1 fractions.
+  * ``unit`` is a client-side concern: v1 always answers in SI, so imperial
+    values are converted on the way out.
+"""
+
+from __future__ import annotations
+
 import logging
 
-from apis.base import QWeatherAPI, validate_lang
+from apis.base import (
+    QWEATHER_DAILY_LIMIT,
+    QWEATHER_HOURLY_LIMIT,
+    QWeatherAPI,
+    is_coordinate_location,
+    normalize_coordinates,
+    validate_lang,
+    validate_location_id,
+)
 
 logger = logging.getLogger(__name__)
 
+# QWeather v1 caps, documented at /docs/api/weather/
+MAX_DAILY_DAYS = 10
+MAX_HOURLY_HOURS = 240
+
+KPH_PER_MPS = 3.6
+MM_PER_INCH = 25.4
+HPA_PER_INHG = 33.8639
+METERS_PER_MILE = 1609.344
+
+
+def _value_of(obj) -> float | None:
+    """Extract the numeric value from a v1 ``{"value", "unit"}`` object."""
+    if isinstance(obj, dict):
+        value = obj.get("value")
+        return value if isinstance(value, (int, float)) else None
+    return obj if isinstance(obj, (int, float)) else None
+
+
+class _Units:
+    """Converts v1 SI values to the requested unit system."""
+
+    def __init__(self, imperial: bool):
+        self.imperial = imperial
+
+    @property
+    def temperature_unit(self) -> str:
+        return "°F" if self.imperial else "°C"
+
+    def temperature(self, obj) -> float | None:
+        value = _value_of(obj)
+        if value is None:
+            return None
+        return round(value * 9 / 5 + 32, 2) if self.imperial else round(value, 2)
+
+    def speed(self, obj) -> float | None:
+        value = _value_of(obj)
+        if value is None:
+            return None
+        # v1 reports m/s; imperial speed is expressed in km/h so it stays
+        # comparable with the legacy v7 API's windSpeed.
+        return round(value * KPH_PER_MPS, 2) if self.imperial else round(value, 2)
+
+    def pressure(self, obj) -> float | None:
+        value = _value_of(obj)
+        if value is None:
+            return None
+        return round(value / HPA_PER_INHG, 2) if self.imperial else round(value, 2)
+
+    def visibility(self, obj) -> float | None:
+        value = _value_of(obj)
+        if value is None:
+            return None
+        return round(value / METERS_PER_MILE, 2) if self.imperial else round(value, 2)
+
+    def precipitation(self, precip: dict | None) -> dict:
+        precip = precip or {}
+        amount = _value_of(precip.get("amount"))
+        if amount is not None:
+            amount = round(amount / MM_PER_INCH, 3) if self.imperial else round(amount, 2)
+        return {
+            "amount": amount,
+            "unit": "in" if self.imperial else "mm",
+            "type": precip.get("type"),
+            "probability": _value_of(precip.get("probability")),
+        }
+
+    @property
+    def speed_unit(self) -> str:
+        return "km/h" if self.imperial else "m/s"
+
+    @property
+    def pressure_unit(self) -> str:
+        return "inHg" if self.imperial else "hPa"
+
+    @property
+    def visibility_unit(self) -> str:
+        return "mi" if self.imperial else "m"
+
+    def wind(self, wind: dict | None) -> dict:
+        wind = wind or {}
+        direction = wind.get("direction") or {}
+        return {
+            "directionDegree": direction.get("degree"),
+            "directionCompass": direction.get("compass"),
+            "scale": wind.get("scale"),
+            "speed": self.speed(wind.get("speed")),
+            "speedUnit": self.speed_unit,
+        }
+
+
+def _astro(astro: dict | None) -> dict:
+    astro = astro or {}
+    keys = (
+        "sunrise",
+        "sunset",
+        "solarNoon",
+        "civilDawn",
+        "civilDusk",
+        "moonrise",
+        "moonset",
+        "moonPhase",
+    )
+    return {key: astro.get(key) for key in keys}
+
 
 class WeatherAPI(QWeatherAPI):
-    """
-    QWeather Weather API - Current, daily, and hourly weather forecasts.
+    """QWeather weather v1 — current conditions, daily and hourly forecasts.
+
     Docs: https://dev.qweather.com/docs/api/weather/
     """
 
+    async def _resolve_location(self, location: str) -> tuple[str, float, float]:
+        """Return (label, lat, lon) for a LocationID or 'lon,lat' pair."""
+        if is_coordinate_location(location):
+            lon_text, lat_text = normalize_coordinates(location).split(",")
+            return f"{lon_text},{lat_text}", float(lat_text), float(lon_text)
+
+        city_id = validate_location_id(location)
+        data = await self._request("/geo/v2/city/lookup", {"location": city_id, "number": 1})
+        results = data.get("location") or []
+        if not results:
+            raise ValueError(
+                f"Could not resolve LocationID '{city_id}' to coordinates. "
+                "Use city_lookup to find a valid LocationID, or pass 'lon,lat' coordinates."
+            )
+        match = results[0]
+        return city_id, float(match["lat"]), float(match["lon"])
+
     async def weather_now(self, location: str, lang: str = None, unit: str = None) -> dict:
-        """
-        Get current weather for a location.
-        Docs: https://dev.qweather.com/docs/api/weather/weather-now/
+        """Get current conditions for a location.
 
-        Args:
-            location: LocationID or coordinates (required). Example: "101010100", "116.41,39.92"
-            lang: Language. Example: "en", "zh"
-            unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
-
-        Returns:
-            dict: {"code": "200", "now": {"obsTime": "2026-05-01T19:00+08:00", "temp": "20", "feelsLike": "17", "icon": "104", "text": "Cloudy", "windDir": "Southeast", "windScale": "2", "windSpeed": "7", "humidity": "36", "precip": "0.0", "pressure": "1005", "vis": "18"}}
+        Docs: https://dev.qweather.com/docs/api/weather/weather-current/
         """
-        params = {"location": location}
+        units = _Units(unit == "i")
+        label, lat, lon = await self._resolve_location(location)
+        params = {}
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
-        if unit:
-            params["unit"] = unit
-        return await self._request("/v7/weather/now", params)
+        data = await self._request(f"/weather/v1/current/{lat}/{lon}", params)
+        return {"location": label, "now": self._normalize_current(data, units)}
 
-    async def weather_daily(self, location: str, days: str = "7d", lang: str = None, unit: str = None) -> dict:
-        """
-        Get daily weather forecast (3-30 days).
+    @staticmethod
+    def _normalize_current(data: dict, units: _Units) -> dict:
+        condition = data.get("condition") or {}
+        return {
+            "observedAt": data.get("validTime"),
+            "temperature": units.temperature(data.get("temperature")),
+            "feelsLike": units.temperature(data.get("feelsLike")),
+            "temperatureUnit": units.temperature_unit,
+            "conditionCode": condition.get("code"),
+            "conditionText": condition.get("text"),
+            "humidity": _value_of(data.get("humidity")),
+            "wind": units.wind(data.get("wind")),
+            "windGust": units.speed(data.get("windGust")),
+            "precipitation": units.precipitation(data.get("precipitation")),
+            "pressure": units.pressure(data.get("pressure")),
+            "pressureUnit": units.pressure_unit,
+            "visibility": units.visibility(data.get("visibility")),
+            "visibilityUnit": units.visibility_unit,
+            "dewPoint": units.temperature(data.get("dewPoint")),
+            "cloudCover": _value_of(data.get("cloudCover")),
+            "uvIndex": data.get("uvIndex"),
+        }
+
+    async def weather_daily(
+        self, location: str, days: str = "7d", lang: str = None, unit: str = None
+    ) -> dict:
+        """Get a daily forecast (1-``QWEATHER_DAILY_LIMIT`` days).
+
         Docs: https://dev.qweather.com/docs/api/weather/weather-daily-forecast/
-
-        Args:
-            location: LocationID or coordinates (required). Example: "101010100", "116.41,39.92"
-            days: Forecast days (required). Example: "3d", "7d", "10d", "15d", "30d"
-            lang: Language. Example: "en", "zh"
-            unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
-
-        Returns:
-            dict: {"code": "200", "daily": [{"fxDate": "2026-05-01", "sunrise": "05:16", "sunset": "19:08", "moonrise": "19:04", "moonset": "04:40", "moonPhase": "Waxing Gibbous", "tempMax": "26", "tempMin": "14", "iconDay": "101", "textDay": "Cloudy", "iconNight": "104", "textNight": "Cloudy", "windDirDay": "East", "windScaleDay": "1-3", "precip": "0.0", "uvIndex": "8"}]}
         """
-        params = {"location": location}
+        units = _Units(unit == "i")
+        count = _parse_count(days, "d", QWEATHER_DAILY_LIMIT, "days")
+        label, lat, lon = await self._resolve_location(location)
+        params = {"days": min(count, MAX_DAILY_DAYS)}
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
-        if unit:
-            params["unit"] = unit
-        return await self._request(f"/v7/weather/{days}", params)
+        data = await self._request(f"/weather/v1/daily/{lat}/{lon}", params)
+        return {
+            "location": label,
+            "daily": [self._normalize_daily(day, units) for day in data.get("days", [])],
+        }
 
-    async def weather_hourly(self, location: str, hours: str = "24h", lang: str = None, unit: str = None) -> dict:
-        """
-        Get hourly weather forecast (24-168 hours).
+    @staticmethod
+    def _normalize_daily(day: dict, units: _Units) -> dict:
+        daytime = day.get("daytime") or {}
+        nighttime = day.get("nighttime") or {}
+        day_condition = daytime.get("condition") or {}
+        night_condition = nighttime.get("condition") or {}
+        return {
+            "date": (day.get("forecastStartTime") or "")[:10],
+            "forecastStartTime": day.get("forecastStartTime"),
+            "forecastEndTime": day.get("forecastEndTime"),
+            "tempMax": units.temperature(day.get("temperatureMax")),
+            "tempMin": units.temperature(day.get("temperatureMin")),
+            "tempAvg": units.temperature(day.get("temperatureAvg")),
+            "temperatureUnit": units.temperature_unit,
+            "conditionDayCode": day_condition.get("code"),
+            "conditionDayText": day_condition.get("text"),
+            "conditionNightCode": night_condition.get("code"),
+            "conditionNightText": night_condition.get("text"),
+            "humidityDay": _value_of(daytime.get("humidity")),
+            "humidityNight": _value_of(nighttime.get("humidity")),
+            "precipitationDay": units.precipitation(daytime.get("precipitation")),
+            "precipitationNight": units.precipitation(nighttime.get("precipitation")),
+            "windDay": units.wind(daytime.get("wind")),
+            "windNight": units.wind(nighttime.get("wind")),
+            "windGustMaxDay": units.speed(daytime.get("windGustMax")),
+            "windGustMaxNight": units.speed(nighttime.get("windGustMax")),
+            "uvIndexMax": day.get("uvIndexMax"),
+            "cloudCoverDay": _value_of(daytime.get("cloudCover")),
+            "astro": _astro(day.get("astro")),
+        }
+
+    async def weather_hourly(
+        self, location: str, hours: str = "24h", lang: str = None, unit: str = None
+    ) -> dict:
+        """Get an hourly forecast (1-``QWEATHER_HOURLY_LIMIT`` hours).
+
         Docs: https://dev.qweather.com/docs/api/weather/weather-hourly-forecast/
-
-        Args:
-            location: LocationID or coordinates (required). Example: "101010100", "116.41,39.92"
-            hours: Forecast hours (required). Example: "24h", "72h", "168h"
-            lang: Language. Example: "en", "zh"
-            unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
-
-        Returns:
-            dict: {"code": "200", "hourly": [{"fxTime": "2026-05-01T20:00+08:00", "temp": "20", "icon": "104", "text": "Cloudy", "windDir": "Southeast", "windScale": "1-3", "windSpeed": "14", "humidity": "31", "pop": "0", "precip": "0.0"}]}
         """
-        params = {"location": location}
+        units = _Units(unit == "i")
+        count = _parse_count(hours, "h", QWEATHER_HOURLY_LIMIT, "hours")
+        label, lat, lon = await self._resolve_location(location)
+        params = {"hours": count}
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
-        if unit:
-            params["unit"] = unit
-        return await self._request(f"/v7/weather/{hours}", params)
+        data = await self._request(f"/weather/v1/hourly/{lat}/{lon}", params)
+        return {
+            "location": label,
+            "hourly": [self._normalize_hourly(hour, units) for hour in data.get("hours", [])],
+        }
 
-    async def grid_weather_now(self, location: str, lang: str = None, unit: str = None) -> dict:
-        """
-        Get grid-based current weather using numerical weather prediction (3-5km resolution).
-        Docs: https://dev.qweather.com/docs/api/weather/grid-weather-now/
+    @staticmethod
+    def _normalize_hourly(hour: dict, units: _Units) -> dict:
+        condition = hour.get("condition") or {}
+        return {
+            "forecastTime": hour.get("forecastTime"),
+            "temperature": units.temperature(hour.get("temperature")),
+            "feelsLike": units.temperature(hour.get("feelsLike")),
+            "temperatureUnit": units.temperature_unit,
+            "conditionCode": condition.get("code"),
+            "conditionText": condition.get("text"),
+            "humidity": _value_of(hour.get("humidity")),
+            "wind": units.wind(hour.get("wind")),
+            "windGust": units.speed(hour.get("windGust")),
+            "precipitation": units.precipitation(hour.get("precipitation")),
+            "pressure": units.pressure(hour.get("pressure")),
+            "pressureUnit": units.pressure_unit,
+            "visibility": units.visibility(hour.get("visibility")),
+            "visibilityUnit": units.visibility_unit,
+            "dewPoint": units.temperature(hour.get("dewPoint")),
+            "cloudCover": _value_of(hour.get("cloudCover")),
+            "uvIndex": hour.get("uvIndex"),
+        }
 
-        Args:
-            location: Coordinates (required). Example: "116.41,39.92" (longitude,latitude)
-            lang: Language. Example: "en", "zh"
-            unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
 
-        Returns:
-            dict: {"code": "200", "now": {"obsTime": "2026-05-01T11:00+00:00", "temp": "20", "feelsLike": "18", "icon": "151", "text": "Few Clouds", "windDir": "Southeast", "windScale": "2", "windSpeed": "11", "humidity": "31", "precip": "0.0", "pressure": "1004"}}
-        """
-        params = {"location": location}
-        lang = validate_lang(lang)
-        if lang:
-            params["lang"] = lang
-        if unit:
-            params["unit"] = unit
-        return await self._request("/v7/grid-weather/now", params)
-
-    async def grid_weather_daily(self, location: str, days: str = "7d", lang: str = None, unit: str = None) -> dict:
-        """
-        Get grid-based daily weather forecast using numerical weather prediction (3-5km resolution).
-        Docs: https://dev.qweather.com/docs/api/weather/grid-weather-daily-forecast/
-
-        Args:
-            location: Coordinates (required). Example: "116.41,39.92"
-            days: Forecast days (required). Example: "3d", "7d"
-            lang: Language. Example: "en", "zh"
-            unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
-
-        Returns:
-            dict: {"code": "200", "daily": [{"fxDate": "2026-05-01", "tempMax": "27", "tempMin": "14", "iconDay": "102", "textDay": "Few Clouds", "iconNight": "152", "textNight": "Few Clouds", "windDirDay": "Southeast", "windScaleDay": "2", "precip": "0.00"}]}
-        """
-        params = {"location": location}
-        lang = validate_lang(lang)
-        if lang:
-            params["lang"] = lang
-        if unit:
-            params["unit"] = unit
-        return await self._request(f"/v7/grid-weather/{days}", params)
-
-    async def grid_weather_hourly(self, location: str, hours: str = "24h", lang: str = None, unit: str = None) -> dict:
-        """
-        Get grid-based hourly weather forecast using numerical weather prediction (3-5km resolution).
-        Docs: https://dev.qweather.com/docs/api/weather/grid-weather-hourly-forecast/
-
-        Args:
-            location: Coordinates (required). Example: "116.41,39.92"
-            hours: Forecast hours (required). Example: "24h", "72h"
-            lang: Language. Example: "en", "zh"
-            unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
-
-        Returns:
-            dict: {"code": "200", "hourly": [{"fxTime": "2026-05-01T12:00+00:00", "temp": "19", "icon": "151", "text": "Few Clouds", "windDir": "Southeast", "windScale": "2", "windSpeed": "9", "humidity": "33", "precip": "0.0"}]}
-        """
-        params = {"location": location}
-        lang = validate_lang(lang)
-        if lang:
-            params["lang"] = lang
-        if unit:
-            params["unit"] = unit
-        return await self._request(f"/v7/grid-weather/{hours}", params)
+def _parse_count(value, suffix: str, limit: int, label: str) -> int:
+    """Parse '7d'/'24h' (or a bare int) into a bounded count."""
+    raw = value[: -len(suffix)] if isinstance(value, str) and value.endswith(suffix) else value
+    try:
+        count = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Invalid {label}: '{value}'. Expected a number of {label} such as "
+            f"'3{suffix}' or '7{suffix}'."
+        ) from None
+    if not (1 <= count <= limit):
+        raise ValueError(f"{label} must be between 1 and {limit}, got {count}")
+    return count

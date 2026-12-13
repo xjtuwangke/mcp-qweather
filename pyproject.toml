@@ -1,9 +1,24 @@
 [project]
 name = "mcp-weather"
-version = "0.1.0"
+version = "0.2.0"
 description = "Weather forecast MCP server using QWeather API"
-requires-python = ">=3.13"
-dependencies = ["fastmcp>=3.0.0", "httpx", "PyJWT>=2.8.0", "cryptography", "pydantic-settings", "python-dotenv"]
+requires-python = ">=3.15"
+dependencies = [
+    "fastmcp>=3.0.0,<4",
+    "httpx",
+    "PyJWT>=2.8.0",
+    "cryptography",
+    "pydantic>=2.14",
+    "pydantic-settings>=2.16",
+    "python-dotenv",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
 
 [build-system]
 requires = ["setuptools>=61.0"]
@@ -11,3 +26,20 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["apis"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: drives the live QWeather API (consumes quota)",
+]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM"]
+ignore = ["E501"]

@@ -1,444 +1,764 @@
-import os
-os.environ.setdefault("TZ", os.environ.get("TZ", "Asia/Shanghai"))
+"""MCP server exposing the QWeather API as tools.
+
+Design notes for agent callers:
+  * Every tool is read-only and talks to a third-party service, so it is
+    annotated with ``readOnlyHint``/``openWorldHint``.
+  * Parameters that only accept a fixed set of values are typed as ``Literal``
+    so the JSON Schema carries an ``enum`` and a model can pick a valid value
+    without a failed call.
+  * Every tool declares an ``output_schema`` so callers know the shape of the
+    result up front.
+  * Failures raise ``ToolError`` with an actionable message (see
+    ``QWeatherAPIError.hint``).
+"""
+
+from __future__ import annotations
 
 import logging
+import os
 import sys
-from typing import Optional
+from contextlib import asynccontextmanager
+from typing import Literal
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-)
+os.environ.setdefault("TZ", os.environ.get("TZ", "Asia/Shanghai"))
 
+LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATEFMT)
+
+# FastMCP renders uvicorn's access log with its own timestamp format.
 uvicorn_logger = logging.getLogger("uvicorn.access")
 uvicorn_logger.handlers.clear()
 uvicorn_handler = logging.StreamHandler(sys.stdout)
-uvicorn_handler.setFormatter(logging.Formatter(
-    fmt="%(asctime)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-))
+uvicorn_handler.setFormatter(logging.Formatter(fmt="%(asctime)s - %(message)s", datefmt=LOG_DATEFMT))
 uvicorn_logger.addHandler(uvicorn_handler)
 uvicorn_logger.setLevel(logging.INFO)
 
-from fastmcp import FastMCP
-from fastmcp.exceptions import NotFoundError
-
-from apis.geo import GeoAPI
-from apis.weather import WeatherAPI
-from apis.minutely import MinutelyAPI
-from apis.base import (
-    validate_coordinates, is_coordinate_location, validate_number,
-    validate_radius, validate_days, validate_hours, validate_date,
-    validate_time, validate_timezone, validate_altitude, validate_unit,
-    validate_latitude, validate_longitude, QWEATHER_VALID_DAYS,
-    QWEATHER_VALID_HOURS, QWEATHER_VALID_GRID_DAYS, QWEATHER_VALID_GRID_HOURS,
-    QWEATHER_VALID_INDICES_DAYS, validate_location_id, validate_country_code,
-    LOCATION_ID_DOC, COORDINATES_DOC, ADM_DOC, RANGE_DOC,
+from fastmcp import FastMCP  # noqa: E402
+from fastmcp.server.middleware.caching import (  # noqa: E402
+    CallToolSettings,
+    ResponseCachingMiddleware,
 )
+
+from apis import (  # noqa: E402
+    AlertAPI,
+    GeoAPI,
+    MinutelyAPI,
+    WeatherAPI,
+    close_shared_http_client,
+)
+from apis.base import (  # noqa: E402
+    validate_altitude,
+    validate_date,
+    validate_lang,
+    validate_latitude,
+    validate_location_id,
+    validate_longitude,
+    validate_number,
+    validate_radius,
+    validate_time,
+    validate_timezone,
+    validate_unit,
+)
+from config import settings  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
+Lang = Literal["zh", "en"]
+Unit = Literal["m", "i"]
+Days = Literal["3d", "7d", "10d", "15d", "30d"]
+Hours = Literal["24h", "72h", "168h"]
+IndicesDays = Literal["1d", "3d"]
+Location = str
 
-class LoggingFastMCP(FastMCP):
-    """FastMCP subclass that logs all tool calls including unknown tools."""
+LOCATION_DESC = (
+    "LocationID (e.g. '101010100', from city_lookup) or 'lon,lat' coordinates "
+    "(e.g. '116.41,39.92'). Coordinates are rounded to 2 decimals."
+)
+COORDS_DESC = "Coordinates as 'lon,lat' (e.g. '116.41,39.92'). Rounded to 2 decimals."
+LANG_DESC = "'zh' for Chinese, 'en' for English. Omit for the API default."
+UNIT_DESC = "'m' for metric (default) or 'i' for imperial."
 
-    async def call_tool(self, name, arguments=None, **kwargs):
-        logger.info(f"[tool] {name}({arguments or {}})")
+
+# ---------------------------------------------------------------------------
+# Output schemas
+# ---------------------------------------------------------------------------
+
+OBJECT = {"type": "object", "additionalProperties": True}
+
+OUTPUT_CITY = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "location": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "id": {"type": "string"},
+                    "lat": {"type": "string"},
+                    "lon": {"type": "string"},
+                    "adm1": {"type": "string"},
+                    "adm2": {"type": "string"},
+                    "country": {"type": "string"},
+                },
+            },
+        },
+    },
+    "required": ["code"],
+}
+
+OUTPUT_POI = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "poi": {"type": "array", "items": OBJECT},
+    },
+    "required": ["code"],
+}
+
+OUTPUT_WEATHER_NOW = {
+    "type": "object",
+    "properties": {
+        "location": {"type": "string"},
+        "now": {
+            "type": "object",
+            "properties": {
+                "observedAt": {"type": "string"},
+                "temperature": {"type": ["number", "null"]},
+                "feelsLike": {"type": ["number", "null"]},
+                "temperatureUnit": {"type": "string"},
+                "conditionCode": {"type": "string"},
+                "conditionText": {"type": "string"},
+                "humidity": {"type": ["number", "null"], "description": "Fraction 0-1"},
+                "wind": {"type": "object"},
+                "windGust": {"type": ["number", "null"]},
+                "precipitation": {"type": "object"},
+                "pressure": {"type": ["number", "null"]},
+                "pressureUnit": {"type": "string"},
+                "visibility": {"type": ["number", "null"]},
+                "visibilityUnit": {"type": "string"},
+                "dewPoint": {"type": ["number", "null"]},
+                "cloudCover": {"type": ["number", "null"], "description": "Fraction 0-1"},
+                "uvIndex": {"type": ["number", "null"]},
+            },
+        },
+    },
+    "required": ["location", "now"],
+}
+
+OUTPUT_WEATHER_DAILY = {
+    "type": "object",
+    "properties": {
+        "location": {"type": "string"},
+        "daily": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string"},
+                    "tempMax": {"type": ["number", "null"]},
+                    "tempMin": {"type": ["number", "null"]},
+                    "tempAvg": {"type": ["number", "null"]},
+                    "conditionDayCode": {"type": "string"},
+                    "conditionDayText": {"type": "string"},
+                    "conditionNightCode": {"type": "string"},
+                    "conditionNightText": {"type": "string"},
+                    "uvIndexMax": {"type": ["number", "null"]},
+                    "astro": {"type": "object"},
+                },
+            },
+        },
+    },
+    "required": ["location", "daily"],
+}
+
+OUTPUT_WEATHER_HOURLY = {
+    "type": "object",
+    "properties": {
+        "location": {"type": "string"},
+        "hourly": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "forecastTime": {"type": "string"},
+                    "temperature": {"type": ["number", "null"]},
+                    "feelsLike": {"type": ["number", "null"]},
+                    "conditionCode": {"type": "string"},
+                    "conditionText": {"type": "string"},
+                    "humidity": {"type": ["number", "null"]},
+                    "wind": {"type": "object"},
+                    "precipitation": {"type": "object"},
+                },
+            },
+        },
+    },
+    "required": ["location", "hourly"],
+}
+
+OUTPUT_ALERTS = {
+    "type": "object",
+    "properties": {
+        "location": {"type": "string"},
+        "zeroResult": {"type": "boolean"},
+        "count": {"type": "integer"},
+        "alerts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "eventType": {"type": "string"},
+                    "severity": {
+                        "type": "string",
+                        "enum": ["extreme", "severe", "moderate", "minor", "unknown"],
+                    },
+                    "urgency": {"type": "string"},
+                    "certainty": {"type": "string"},
+                    "headline": {"type": "string"},
+                    "description": {"type": "string"},
+                    "instruction": {"type": "string"},
+                    "expireTime": {"type": "string"},
+                },
+            },
+        },
+    },
+    "required": ["location", "alerts", "count"],
+}
+
+OUTPUT_INDICES = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "daily": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string"},
+                    "type": {"type": "string"},
+                    "name": {"type": "string"},
+                    "level": {"type": "string"},
+                    "category": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+            },
+        },
+    },
+    "required": ["code"],
+}
+
+OUTPUT_MINUTELY = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "summary": {"type": "string"},
+        "minutely": {"type": "array", "items": OBJECT},
+    },
+    "required": ["code"],
+}
+
+OUTPUT_AIR = {"type": "object", "properties": {"metadata": OBJECT, "indexes": {"type": "array"}}}
+
+OUTPUT_AIR_FORECAST = {
+    "type": "object",
+    "properties": {"metadata": OBJECT, "hours": {"type": "array"}, "days": {"type": "array"}},
+}
+
+OUTPUT_ASTRONOMY = {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}
+
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}
+
+
+# ---------------------------------------------------------------------------
+# Lifespan: close the pooled HTTP client on shutdown
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def lifespan(_server: FastMCP):
+    try:
+        yield {}
+    finally:
+        await close_shared_http_client()
+        logger.info("Closed shared HTTP client")
+
+
+class ResilientCacheMiddleware(ResponseCachingMiddleware):
+    """Response caching that never fails a tool call.
+
+    The upstream middleware lets any cache-backend error (a failed `get`/`put`,
+    an unserialisable result) propagate to the caller, which turns a caching
+    problem into a spurious tool failure. Here the cache is best-effort: on any
+    error we fall back to executing the tool and skip storing the result.
+    """
+
+    async def on_call_tool(self, context, call_next):
         try:
-            return await super().call_tool(name, arguments, **kwargs)
-        except NotFoundError:
-            logger.error(f"[tool] {name} - tool not found")
-            raise
+            return await super().on_call_tool(context, call_next)
+        except Exception:
+            logger.warning("Response cache failed for %r; bypassing cache", context.message.name)
+            return await call_next(context)
 
 
-mcp = LoggingFastMCP("Weather MCP")
+mcp = FastMCP(
+    "Weather MCP",
+    instructions=(
+        "Weather, air quality, astronomy and severe-weather-alert data from QWeather "
+        "(和风天气). Resolve a place with city_lookup first, then pass the returned "
+        "LocationID (or 'lon,lat' coordinates) to the other tools. "
+        "weather_now/alerts_now answer for right now; daily/hourly tools answer for "
+        "forecasts. Units are metric by default; pass unit='i' for imperial."
+    ),
+    lifespan=lifespan,
+    mask_error_details=False,
+)
+
+# Cache identical tool calls briefly: QWeather bills per request and asks
+# clients to cache. Read-only data only, so this is safe.
+#
+# `ResilientCacheMiddleware` is used instead of the stock class: a cache-backend
+# failure must never surface as a tool error.
+mcp.add_middleware(
+    ResilientCacheMiddleware(
+        call_tool_settings=CallToolSettings(
+            ttl=max(0, settings.cache_ttl),
+        )
+    )
+)
+
 geo_api = GeoAPI()
 weather_api = WeatherAPI()
 minutely_api = MinutelyAPI()
-
-# =============================================================================
-# TOOLS - Geo lookups as tools for consistency
-# =============================================================================
-
-
-@mcp.tool()
-async def city_lookup(location: str, adm: Optional[str] = None, range: Optional[str] = None, number: int = 10, lang: Optional[str] = None) -> dict:
-    """
-    City search by name or coordinates.
-
-    Args:
-        location: City name (e.g. "Beijing"), LocationID (e.g. "101010100"), or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier obtained from this tool.
-        adm: Upper administrative district. adm1=province/state (e.g. "Beijing", "Guangdong"), adm2=city (e.g. "Beijing" for districts within it). Note: QWeather's admin levels may not match actual administrative divisions.
-        range: Country code (ISO 3166 alpha-2). Example: "cn", "us", "jp"
-        number: Number of results (1-20, default 10). Example: 5, 10
-        lang: Language. Example: "en", "zh"
-
-    Returns:
-        dict: {"code": "200", "location": [{"name": "Beijing", "id": "101010100", "lat": "39.91", "lon": "116.39", "adm2": "Beijing", "adm1": "Beijing", "country": "China"}]}
-    """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    number = validate_number(number)
-    if range:
-        range = validate_country_code(range)
-    return await geo_api.city_lookup(location, adm, range, number, lang)
-
-
-@mcp.tool()
-async def poi_lookup(location: str, type: str = "scenic", city: str = None, number: int = 10, lang: str = None) -> dict:
-    """
-    POI (Points of Interest) search by keyword or coordinates.
-
-    Args:
-        location: Location name (e.g. "Beijing"), LocationID (e.g. "101010100"), or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier obtained from city_lookup.
-        type: POI type (default: "scenic"). Example: "scenic", "TSTA" (tide station), "ARPT" (airport)
-        city: Limit search to specific city by name or LocationID. Example: "Beijing", "101010100"
-        number: Number of results (1-20, default 10). Example: 5, 10
-        lang: Language. Example: "en", "zh"
-
-    Returns:
-        dict: {"code": "200", "poi": [{"name": "Beijing Temple", "id": "10101010007A", "lat": "39.94", "lon": "116.41", "type": "scenic", "adm2": "Beijing", "adm1": "Beijing", "country": "China"}]}
-    """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    number = validate_number(number)
-    return await geo_api.poi_lookup(location, type, city, number, lang)
-
-
-@mcp.tool()
-async def poi_range(location: str, type: str = "scenic", radius: int = 5, number: int = 10, lang: str = None) -> dict:
-    """
-    POI search within a radius of specified coordinates.
-
-    Args:
-        location: Coordinates in longitude,latitude format (e.g. "116.41,39.92"). Required for this tool.
-        type: POI type (default: "scenic"). Example: "scenic", "TSTA" (tide station)
-        radius: Search radius in km (1-50, default 5). Example: 5, 10, 20
-        number: Number of results (1-20, default 10). Example: 5, 10
-        lang: Language. Example: "en", "zh"
-
-    Returns:
-        dict: {"code": "200", "poi": [{"name": "Zhongshan Park", "id": "10101010016A", "lat": "39.91", "lon": "116.39", "type": "scenic", "adm2": "Beijing", "adm1": "Beijing", "country": "China"}]}
-    """
-    validate_coordinates(location)
-    radius = validate_radius(radius)
-    number = validate_number(number)
-    return await geo_api.poi_range(location, type, radius, number, lang)
+alert_api = AlertAPI()
 
 
 # =============================================================================
-# TOOLS - Dynamic/semantic operations (Weather, Air Quality, Astronomy)
+# Geo tools
 # =============================================================================
 
 
-@mcp.tool()
-async def weather_now(location: str, lang: str = None, unit: str = None) -> dict:
-    """
-    Get current weather for a location using QWeather API.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_CITY)
+async def city_lookup(
+    location: str,
+    adm: str | None = None,
+    range: str | None = None,
+    number: int = 10,
+    lang: Lang | None = None,
+) -> dict:
+    """Search for a city and get its LocationID, coordinates and timezone.
+
+    Use this first when you only know a place name: every other tool accepts
+    either the returned LocationID or the returned coordinates.
 
     Args:
-        location: LocationID (e.g. "101010100", obtained from city_lookup) or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier.
-        lang: Language. Example: "en", "zh"
-        unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
+        location: City name (e.g. "Beijing"), LocationID (e.g. "101010100"), or
+            'lon,lat' coordinates (e.g. "116.41,39.92"). A name may be returned
+            in several matches — pick the most specific adm2/adm1.
+        adm: Filter by administrative district: adm1 is the province/state
+            (e.g. "Beijing", "Guangdong"), adm2 the city. QWeather's levels may
+            not match official divisions.
+        range: ISO 3166 alpha-2 country code to restrict results (e.g. "cn").
+        number: Maximum number of matches, 1-20.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "now": {"obsTime": "2026-05-01T19:00+08:00", "temp": "20", "feelsLike": "17", "icon": "104", "text": "Cloudy", "windDir": "Southeast", "windScale": "2", "windSpeed": "7", "humidity": "36", "precip": "0.0", "pressure": "1005", "vis": "18"}}
+        {"code": "200", "location": [{"name", "id", "lat", "lon", "adm1", "adm2", "country"}]}
+        An empty list means nothing matched.
     """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    if unit:
-        unit = validate_unit(unit)
-    return await weather_api.weather_now(location, lang, unit)
+    return await geo_api.city_lookup(location, adm, range, validate_number(number), validate_lang(lang))
 
 
-@mcp.tool()
-async def weather_daily(location: str, days: str = "7d", lang: str = None, unit: str = None) -> dict:
-    """
-    Get daily weather forecast for a location using QWeather API.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_POI)
+async def poi_lookup(
+    location: str,
+    type: str = "scenic",
+    city: str | None = None,
+    number: int = 10,
+    lang: Lang | None = None,
+) -> dict:
+    """Search points of interest (scenic spots, tide stations) near a place.
 
     Args:
-        location: LocationID (e.g. "101010100", obtained from city_lookup) or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier.
-        days: Forecast days (required). Example: "3d", "7d", "10d", "15d", "30d"
-        lang: Language. Example: "en", "zh"
-        unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
+        location: Place name (e.g. "Beijing"), LocationID, or 'lon,lat'.
+        type: POI type code — "scenic" (attractions) or "TSTA" (tide stations).
+            These are the only two types the API documents; other values return 400.
+        city: Restrict the search to this city (name or LocationID).
+        number: Maximum number of results, 1-20.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "daily": [{"fxDate": "2026-05-01", "sunrise": "05:16", "sunset": "19:08", "moonrise": "19:04", "moonset": "04:40", "moonPhase": "Waxing Gibbous", "tempMax": "26", "tempMin": "14", "iconDay": "101", "textDay": "Cloudy", "iconNight": "104", "textNight": "Cloudy", "windDirDay": "East", "windScaleDay": "1-3", "precip": "0.0", "uvIndex": "8"}]}
+        {"code": "200", "poi": [{"name", "id", "lat", "lon", "type", "adm1", "adm2", "country"}]}
+        Note: tide-station (TSTA) results depend on the API plan and region and
+        frequently come back empty even when the request is valid.
     """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    days = validate_days(days)
-    if unit:
-        unit = validate_unit(unit)
-    return await weather_api.weather_daily(location, days, lang, unit)
+    return await geo_api.poi_lookup(
+        location, type, city, validate_number(number), validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def weather_hourly(location: str, hours: str = "24h", lang: str = None, unit: str = None) -> dict:
-    """
-    Get hourly weather forecast for a location using QWeather API.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_POI)
+async def poi_range(
+    location: str,
+    type: str = "scenic",
+    radius: int = 5,
+    number: int = 10,
+    lang: Lang | None = None,
+) -> dict:
+    """Search points of interest within a radius of a coordinate.
 
     Args:
-        location: LocationID (e.g. "101010100", obtained from city_lookup) or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier.
-        hours: Forecast hours (required). Example: "24h", "72h", "168h"
-        lang: Language. Example: "en", "zh"
-        unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
+        location: 'lon,lat' coordinates (e.g. "116.41,39.92"). Required: this
+            tool cannot take a LocationID.
+        type: POI type code, e.g. "scenic", "TSTA".
+        radius: Search radius in km, 1-50.
+        number: Maximum number of results, 1-20.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "hourly": [{"fxTime": "2026-05-01T20:00+08:00", "temp": "20", "icon": "104", "text": "Cloudy", "windDir": "Southeast", "windScale": "1-3", "windSpeed": "14", "humidity": "31", "pop": "0", "precip": "0.0"}]}
+        {"code": "200", "poi": [{"name", "id", "lat", "lon", "type", ...}]}
     """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    hours = validate_hours(hours)
-    if unit:
-        unit = validate_unit(unit)
-    return await weather_api.weather_hourly(location, hours, lang, unit)
+    return await geo_api.poi_range(
+        location, type, validate_radius(radius), validate_number(number), validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def grid_weather_now(location: str, lang: str = None, unit: str = None) -> dict:
-    """
-    Get grid-based current weather using numerical weather prediction model (3-5km resolution).
+# =============================================================================
+# Weather tools
+# =============================================================================
+
+
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_WEATHER_NOW)
+async def weather_now(
+    location: str, lang: Lang | None = None, unit: Unit | None = None
+) -> dict:
+    """Current conditions: temperature, feels-like, humidity, wind, pressure, visibility, UV.
 
     Args:
-        location: Coordinates in longitude,latitude format (e.g. "116.41,39.92"). Required for grid weather.
-        lang: Language. Example: "en", "zh"
-        unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
+        location: LocationID (e.g. "101010100") or 'lon,lat' (e.g. "116.41,39.92").
+        lang: 'zh' or 'en'.
+        unit: 'm' metric (default) or 'i' imperial.
 
     Returns:
-        dict: {"code": "200", "now": {"obsTime": "2026-05-01T11:00+00:00", "temp": "20", "feelsLike": "18", "icon": "151", "text": "Few Clouds", "windDir": "Southeast", "windScale": "2", "windSpeed": "11", "humidity": "31", "precip": "0.0", "pressure": "1004"}}
+        {"location": "...", "now": {"observedAt", "temperature", "feelsLike",
+         "temperatureUnit", "conditionCode", "conditionText", "humidity" (0-1),
+         "wind": {"directionDegree", "directionCompass", "scale", "speed", "speedUnit"},
+         "windGust", "precipitation": {"amount", "unit", "type", "probability"},
+         "pressure", "pressureUnit", "visibility", "visibilityUnit", "dewPoint",
+         "cloudCover" (0-1), "uvIndex"}}
     """
-    validate_coordinates(location)
-    if unit:
-        unit = validate_unit(unit)
-    return await weather_api.grid_weather_now(location, lang, unit)
+    return await weather_api.weather_now(location, validate_lang(lang), validate_unit(unit))
 
 
-@mcp.tool()
-async def grid_weather_daily(location: str, days: str = "7d", lang: str = None, unit: str = None) -> dict:
-    """
-    Get grid-based daily weather forecast using numerical weather prediction model (3-5km resolution).
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_WEATHER_DAILY)
+async def weather_daily(
+    location: str,
+    days: Days = "7d",
+    lang: Lang | None = None,
+    unit: Unit | None = None,
+) -> dict:
+    """Daily forecast with daytime/nighttime conditions and sun/moon times.
 
     Args:
-        location: Coordinates in longitude,latitude format (e.g. "116.41,39.92"). Required for grid weather.
-        days: Forecast days (required). Example: "3d", "7d"
-        lang: Language. Example: "en", "zh"
-        unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
+        location: LocationID or 'lon,lat'.
+        days: One of "3d", "7d", "10d", "15d", "30d". Values above 10 days are
+            answered with the API's 10-day maximum.
+        lang: 'zh' or 'en'.
+        unit: 'm' metric (default) or 'i' imperial.
 
     Returns:
-        dict: {"code": "200", "daily": [{"fxDate": "2026-05-01", "tempMax": "27", "tempMin": "14", "iconDay": "102", "textDay": "Few Clouds", "iconNight": "152", "textNight": "Few Clouds", "windDirDay": "Southeast", "windScaleDay": "2", "precip": "0.00"}]}
+        {"location": "...", "daily": [{"date", "tempMax", "tempMin", "tempAvg",
+         "conditionDayCode", "conditionDayText", "conditionNightCode",
+         "conditionNightText", "humidityDay", "precipitationDay", "precipitationNight",
+         "windDay", "windNight", "uvIndexMax", "cloudCoverDay",
+         "astro": {"sunrise", "sunset", "moonrise", "moonset", "moonPhase", ...}}]}
     """
-    validate_coordinates(location)
-    days = validate_days(days, QWEATHER_VALID_GRID_DAYS)
-    if unit:
-        unit = validate_unit(unit)
-    return await weather_api.grid_weather_daily(location, days, lang, unit)
+    return await weather_api.weather_daily(
+        location, days, validate_lang(lang), validate_unit(unit)
+    )
 
 
-@mcp.tool()
-async def grid_weather_hourly(location: str, hours: str = "24h", lang: str = None, unit: str = None) -> dict:
-    """
-    Get grid-based hourly weather forecast using numerical weather prediction model (3-5km resolution).
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_WEATHER_HOURLY)
+async def weather_hourly(
+    location: str,
+    hours: Hours = "24h",
+    lang: Lang | None = None,
+    unit: Unit | None = None,
+) -> dict:
+    """Hourly forecast.
 
     Args:
-        location: Coordinates in longitude,latitude format (e.g. "116.41,39.92"). Required for grid weather.
-        hours: Forecast hours (required). Example: "24h", "72h"
-        lang: Language. Example: "en", "zh"
-        unit: Unit system - "m" for metric, "i" for imperial (default: metric). Example: "m", "i"
+        location: LocationID or 'lon,lat'.
+        hours: One of "24h", "72h", "168h". The API supports up to 240 hours.
+        lang: 'zh' or 'en'.
+        unit: 'm' metric (default) or 'i' imperial.
 
     Returns:
-        dict: {"code": "200", "hourly": [{"fxTime": "2026-05-01T12:00+00:00", "temp": "19", "icon": "151", "text": "Few Clouds", "windDir": "Southeast", "windScale": "2", "windSpeed": "9", "humidity": "33", "precip": "0.0"}]}
+        {"location": "...", "hourly": [{"forecastTime", "temperature", "feelsLike",
+         "conditionCode", "conditionText", "humidity", "wind", "windGust",
+         "precipitation", "pressure", "visibility", "dewPoint", "cloudCover", "uvIndex"}]}
     """
-    validate_coordinates(location)
-    hours = validate_hours(hours, QWEATHER_VALID_GRID_HOURS)
-    if unit:
-        unit = validate_unit(unit)
-    return await weather_api.grid_weather_hourly(location, hours, lang, unit)
+    return await weather_api.weather_hourly(
+        location, hours, validate_lang(lang), validate_unit(unit)
+    )
 
 
-@mcp.tool()
-async def minutely_precipitation(location: str, lang: str = None) -> dict:
-    """
-    Get minutely precipitation forecast (next 2 hours, 5-min intervals) for China.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_ALERTS)
+async def alerts_now(
+    lat: float,
+    lon: float,
+    local_time: bool | None = None,
+    lang: Lang | None = None,
+) -> dict:
+    """Official severe-weather alerts currently in effect at a point.
+
+    Use this for typhoons, rainstorms, heat waves, gales, etc. An empty
+    ``alerts`` list is a normal answer meaning no alert is active.
 
     Args:
-        location: Coordinates in longitude,latitude format (e.g. "116.41,39.92"). China only.
-        lang: Language. Example: "en", "zh"
+        lat: Latitude, e.g. 39.92.
+        lon: Longitude, e.g. 116.41.
+        local_time: Return local times instead of UTC.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "summary": "No precipitation in the next 2 hours", "minutely": [{"fxTime": "2026-05-01T19:05+08:00", "precip": "0.00", "type": "rain"}]}
+        {"location": "lon,lat", "zeroResult": bool, "count": int,
+         "alerts": [{"id", "senderName", "issuedTime", "effectiveTime", "expireTime",
+         "messageType" (alert|update|cancel), "eventType", "eventCode",
+         "severity" (extreme|severe|moderate|minor|unknown), "urgency", "certainty",
+         "color", "headline", "description", "instruction"}]}
     """
-    validate_coordinates(location)
-    return await minutely_api.minutely_precipitation(location, lang)
+    return await alert_api.alerts_now(
+        lat, lon, local_time, validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def indices_forecast(location: str, type: str, days: str = "1d", lang: str = None) -> dict:
-    """
-    Get weather indices forecast (car wash, clothing, UV, etc.).
+# =============================================================================
+# Minutely / indices / air quality tools
+# =============================================================================
+
+
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_MINUTELY)
+async def minutely_precipitation(location: str, lang: Lang | None = None) -> dict:
+    """Minutely precipitation for the next 2 hours (China only).
 
     Args:
-        location: LocationID (e.g. "101010100", obtained from city_lookup) or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier.
-        type: Index type IDs (required, comma-separated). Example: "1,2,3"
-              Types: 1=Sports, 2=Car Wash, 3=Clothing, 4=Cold, 5=Exercise, 6=Tourism,
-              7=UV Index, 8=Air Pollution Diffusion, 9=AC, 10=Allergy,
-              11=Sunglasses, 12=Makeup, 13=Drying, 14=Traffic, 15=Fishing, 16=Sunscreen
-        days: Forecast days. Example: "1d", "3d"
-        lang: Language. Example: "en", "zh"
+        location: 'lon,lat' coordinates (e.g. "116.41,39.92"). Required.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "daily": [{"date": "2026-05-01", "type": "3", "name": "Clothing Index", "level": "4", "category": "Moderate", "text": "Wear a light jacket."}]}
+        {"code": "200", "summary": "short human-readable summary",
+         "minutely": [{"fxTime", "precip", "type"}]}
     """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    days = validate_days(days, QWEATHER_VALID_INDICES_DAYS)
-    return await minutely_api.indices_forecast(location, type, days, lang)
+    return await minutely_api.minutely_precipitation(location, validate_lang(lang))
 
 
-@mcp.tool()
-async def air_now(lat: float, lon: float, lang: str = None) -> dict:
-    """
-    Get current air quality index (AQI) for coordinates.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_INDICES)
+async def indices_forecast(
+    location: str,
+    type: str,
+    days: IndicesDays = "1d",
+    lang: Lang | None = None,
+) -> dict:
+    """Lifestyle indices: clothing, car wash, UV, sport, allergy and more.
 
     Args:
-        lat: Latitude (decimal, up to 2 decimal places). Example: 39.92
-        lon: Longitude (decimal, up to 2 decimal places). Example: 116.41
-        lang: Language. Example: "en", "zh"
+        location: LocationID or 'lon,lat'.
+        type: Comma-separated index IDs 1-16. 1=Sports, 2=Car Wash, 3=Clothing,
+            4=Cold, 5=Exercise, 6=Tourism, 7=UV, 8=Air Pollution Diffusion,
+            9=AC, 10=Allergy, 11=Sunglasses, 12=Makeup, 13=Drying,
+            14=Traffic, 15=Fishing, 16=Sunscreen.
+        days: "1d" or "3d".
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "indexes": [{"code": "cn-mee", "name": "AQI (CN)", "aqi": 78, "level": "2", "category": "Good"}], "pollutants": [{"code": "pm2p5", "name": "PM2.5", "concentration": {"value": 46.14, "unit": "μg/m³"}}], "stations": [{"id": "P58655", "name": "Wanshou Xigong"}]}
+        {"code": "200", "daily": [{"date", "type", "name", "level", "category", "text"}]}
     """
-    lat = validate_latitude(lat)
-    lon = validate_longitude(lon)
-    return await minutely_api.air_now(lat, lon, lang)
+    return await minutely_api.indices_forecast(
+        location, type, days, validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def air_hourly(lat: float, lon: float, local_time: Optional[bool] = None, lang: str = None) -> dict:
-    """
-    Get hourly air quality forecast (next 24 hours).
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_AIR)
+async def air_now(lat: float, lon: float, lang: Lang | None = None) -> dict:
+    """Current air quality index and pollutant concentrations at a coordinate.
 
     Args:
-        lat: Latitude (decimal, up to 2 decimal places). Example: 39.92
-        lon: Longitude (decimal, up to 2 decimal places). Example: 116.41
-        local_time: Return local time (true/false, default false). Example: True, False
-        lang: Language. Example: "en", "zh"
+        lat: Latitude, e.g. 39.92.
+        lon: Longitude, e.g. 116.41.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "hours": [{"forecastTime": "2026-05-01T12:00Z", "indexes": [{"code": "cn-mee", "name": "AQI (CN)", "aqi": 63, "level": "2", "category": "Good"}], "pollutants": []}]}
+        {"metadata": {...}, "indexes": [{"code", "name", "aqi", "level",
+         "category", "primaryPollutant", "health"}], "pollutants": [...],
+         "stations": [{"id", "name"}]}
     """
-    lat = validate_latitude(lat)
-    lon = validate_longitude(lon)
-    return await minutely_api.air_hourly(lat, lon, local_time, lang)
+    return await minutely_api.air_now(
+        validate_latitude(lat), validate_longitude(lon), validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def air_daily(lat: float, lon: float, local_time: Optional[bool] = None, lang: str = None) -> dict:
-    """
-    Get daily air quality forecast (next 3 days).
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_AIR_FORECAST)
+async def air_hourly(
+    lat: float,
+    lon: float,
+    local_time: bool | None = None,
+    lang: Lang | None = None,
+) -> dict:
+    """Hourly air quality forecast for the next 24 hours.
 
     Args:
-        lat: Latitude (decimal, up to 2 decimal places). Example: 39.92
-        lon: Longitude (decimal, up to 2 decimal places). Example: 116.41
-        local_time: Return local time (true/false, default false). Example: True, False
-        lang: Language. Example: "en", "zh"
+        lat: Latitude, e.g. 39.92.
+        lon: Longitude, e.g. 116.41.
+        local_time: Return local times instead of UTC.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "days": [{"forecastStartTime": "2026-04-30T16:00Z", "forecastEndTime": "2026-05-01T16:00Z", "indexes": [{"code": "cn-mee", "name": "AQI (CN)", "aqi": 78, "level": "2", "category": "Good"}], "pollutants": []}]}
+        {"metadata": {...}, "hours": [{"forecastTime", "indexes": [...], "pollutants": [...]}]}
     """
-    lat = validate_latitude(lat)
-    lon = validate_longitude(lon)
-    return await minutely_api.air_daily(lat, lon, local_time, lang)
+    return await minutely_api.air_hourly(
+        validate_latitude(lat), validate_longitude(lon), local_time, validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def air_station(location_id: str, lang: str = None) -> dict:
-    """
-    Get air quality data for a specific monitoring station.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_AIR_FORECAST)
+async def air_daily(
+    lat: float,
+    lon: float,
+    local_time: bool | None = None,
+    lang: Lang | None = None,
+) -> dict:
+    """Daily air quality forecast for the next 3 days.
 
     Args:
-        location_id: Station LocationID (required, obtained from air_now response). Example: "P53763"
-        lang: Language. Example: "en", "zh"
+        lat: Latitude, e.g. 39.92.
+        lon: Longitude, e.g. 116.41.
+        local_time: Return local times instead of UTC.
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "pollutants": [{"code": "pm2p5", "name": "PM2.5", "fullName": "Particulate Matter (≤2.5μm)", "concentration": {"value": 27.0, "unit": "μg/m³"}}]}
+        {"metadata": {...}, "days": [{"forecastStartTime", "forecastEndTime",
+         "indexes": [...], "pollutants": [...]}]}
     """
-    location_id = validate_location_id(location_id)
-    return await minutely_api.air_station(location_id, lang)
+    return await minutely_api.air_daily(
+        validate_latitude(lat), validate_longitude(lon), local_time, validate_lang(lang)
+    )
 
 
-@mcp.tool()
-async def astronomy_sun(location: str, date: str, lang: str = None) -> dict:
-    """
-    Get sunrise and sunset times for a location.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_AIR)
+async def air_station(location_id: str, lang: Lang | None = None) -> dict:
+    """Air quality at a specific monitoring station.
 
     Args:
-        location: LocationID (e.g. "101010100", obtained from city_lookup) or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier.
-        date: Date (required). Example: "20260201" (yyyyMMdd format)
-        lang: Language. Example: "en", "zh"
+        location_id: Station LocationID, e.g. "P53763" (ids come from air_now's
+            "stations" list).
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "sunrise": "2026-05-01T05:16+08:00", "sunset": "2026-05-01T19:08+08:00"}
+        {"metadata": {...}, "indexes": [...], "pollutants": [{"code", "name",
+         "fullName", "concentration": {"value", "unit"}}]}
     """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    date = validate_date(date)
-    return await minutely_api.astronomy_sun(location, date, lang)
+    return await minutely_api.air_station(validate_location_id(location_id), validate_lang(lang))
 
 
-@mcp.tool()
-async def astronomy_moon(location: str, date: str, lang: str = None) -> dict:
-    """
-    Get moonrise, moonset and hourly moon phase for a location.
+# =============================================================================
+# Astronomy tools
+# =============================================================================
+
+
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_ASTRONOMY)
+async def astronomy_sun(location: str, date: str, lang: Lang | None = None) -> dict:
+    """Sunrise and sunset for a date (within the next 60 days).
 
     Args:
-        location: LocationID (e.g. "101010100", obtained from city_lookup) or coordinates in longitude,latitude format (e.g. "116.41,39.92"). LocationID is a unique place identifier.
-        date: Date (required). Example: "20260201" (yyyyMMdd format)
-        lang: Language. Example: "en", "zh"
+        location: LocationID or 'lon,lat'.
+        date: 'yyyyMMdd', e.g. "20261214".
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "moonrise": "2026-05-01T19:04+08:00", "moonset": "2026-05-01T04:40+08:00", "moonPhase": [{"fxTime": "2026-05-01T00:00+08:00", "value": "0.47", "name": "Waxing Gibbous", "illumination": "99", "icon": "803"}]}
+        {"code": "200", "sunrise": "...", "sunset": "..."}
     """
-    if is_coordinate_location(location):
-        validate_coordinates(location)
-    date = validate_date(date)
-    return await minutely_api.astronomy_moon(location, date, lang)
+    return await minutely_api.astronomy_sun(location, validate_date(date), validate_lang(lang))
 
 
-@mcp.tool()
-async def solar_elevation_angle(location: str, date: str, time: str, tz: str, alt: float, lang: str = None) -> dict:
-    """
-    Get solar elevation and azimuth angles for any time point.
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_ASTRONOMY)
+async def astronomy_moon(location: str, date: str, lang: Lang | None = None) -> dict:
+    """Moonrise, moonset and hourly moon phase for a date (within the next 60 days).
 
     Args:
-        location: Coordinates in longitude,latitude format (e.g. "116.41,39.92"). Required.
-        date: Date (required). Example: "20260201" (yyyyMMdd)
-        time: Time (required). Example: "1230" (HHmm, 24-hour)
-        tz: Timezone (required). Example: "0800", "-0530"
-        alt: Altitude in meters (required). Example: 43
-        lang: Language. Example: "en", "zh"
+        location: LocationID or 'lon,lat'.
+        date: 'yyyyMMdd', e.g. "20261214".
+        lang: 'zh' or 'en'.
 
     Returns:
-        dict: {"code": "200", "solarElevationAngle": "64.83", "solarAzimuthAngle": "190.55", "solarHour": "1218", "hourAngle": "-4.63"}
+        {"code": "200", "moonrise": "...", "moonset": "...",
+         "moonPhase": [{"fxTime", "value", "name", "illumination", "icon"}]}
     """
-    validate_coordinates(location)
-    date = validate_date(date)
-    time = validate_time(time)
-    tz = validate_timezone(tz)
-    alt = validate_altitude(alt)
-    return await minutely_api.solar_elevation_angle(location, date, time, tz, alt, lang)
+    return await minutely_api.astronomy_moon(location, validate_date(date), validate_lang(lang))
+
+
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_ASTRONOMY)
+async def solar_elevation_angle(
+    location: str,
+    date: str,
+    time: str,
+    tz: str,
+    alt: float,
+    lang: Lang | None = None,
+) -> dict:
+    """Solar elevation and azimuth angles at an instant.
+
+    Args:
+        location: 'lon,lat' coordinates (e.g. "116.41,39.92"). Required.
+        date: 'yyyyMMdd', e.g. "20261214".
+        time: 'HHmm' 24-hour, e.g. "1230".
+        tz: UTC offset as '±HHmm', e.g. "0800" or "-0530".
+        alt: Altitude above sea level in metres, -500 to 10000.
+        lang: 'zh' or 'en'.
+
+    Returns:
+        {"code": "200", "solarElevationAngle": "...", "solarAzimuthAngle": "...",
+         "solarHour": "...", "hourAngle": "..."}
+    """
+    return await minutely_api.solar_elevation_angle(
+        location,
+        validate_date(date),
+        validate_time(time),
+        validate_timezone(tz),
+        validate_altitude(alt),
+        validate_lang(lang),
+    )
+
+
+# =============================================================================
+# Entry point
+# =============================================================================
+
+
+def main() -> None:
+    if "--stdio" in sys.argv:
+        mcp.run(transport="stdio")
+        return
+
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+
+    @mcp.custom_route("/.well-known/health", methods=["GET"])
+    async def health_check(request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"})
+
+    # Configurable bind address: 127.0.0.1 by default so a quota-consuming
+    # proxy is not exposed to the network unless asked for (MCP_HOST=0.0.0.0).
+    mcp.run(
+        transport="streamable-http",
+        host=settings.host,
+        port=settings.port,
+        show_banner=True,
+    )
 
 
 if __name__ == "__main__":
-    if "--stdio" in sys.argv:
-        mcp.run(transport="stdio")
-    else:
-        from starlette.responses import JSONResponse
-        from starlette.requests import Request
-
-        @mcp.custom_route("/.well-known/health", methods=["GET"])
-        async def health_check(request: Request):
-            return JSONResponse({"status": "ok"})
-
-        mcp.run(transport="streamable-http", host="0.0.0.0", port=8000, show_banner=True)
+    main()

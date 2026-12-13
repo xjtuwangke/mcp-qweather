@@ -1,12 +1,15 @@
 # Weather MCP Server
 
-基于 [FastMCP](https://gofastmcp.com) 框架开发的天气预报MCP服务，集成和风天气API。
+基于 [FastMCP](https://gofastmcp.com) 框架开发的天气预报 MCP 服务，集成和风天气 API。
 
 ## 特性
 
-- **18个工具** - 天气、地理、空气质量、天文等数据查询
-- **JWT认证** - Ed25519签名保障安全
-- **Docker部署** - 支持IP:Port远程访问(HTTP模式)
+- **16 个工具** — 天气、地理、空气质量、天文、**灾害预警**等数据查询
+- **最新 API 版本** — 天气使用 v1、空气质量使用 v1、预警使用 weatheralert v1（旧 v7 接口已陆续停服）
+- **面向 Agent 设计** — 参数带枚举、工具带 output schema 与只读注解、错误信息可直接指导下一步动作
+- **JWT 认证** — Ed25519 签名保障安全，令牌进程内共享
+- **内置缓存** — 相同调用按 TTL 缓存，节省配额（和风天气官方建议）
+- **Docker 部署** — 支持 IP:Port 远程访问（HTTP 模式）
 
 ## 快速开始
 
@@ -17,14 +20,15 @@ cp .env.example .env
 # 编辑 .env 填入凭据
 ```
 
-### 2. 本地运行 (Stdio模式)
+### 2. 本地运行
 
 ```bash
-uv sync
-uv run python server.py
+uv sync --extra dev
+uv run python server.py --stdio   # Stdio 模式（本地 MCP 客户端）
+uv run python server.py           # HTTP 模式（默认 127.0.0.1:8000）
 ```
 
-### 3. Docker部署 (HTTP模式)
+### 3. Docker 部署 (HTTP 模式)
 
 ```bash
 # 配置环境变量
@@ -36,12 +40,12 @@ export QWEATHER_PROJECT_ID="your-project-id"
 ./docker-run.sh --detach
 ```
 
-或使用docker-compose:
+或使用 docker-compose:
 
 ```bash
 cp .env.example .env
 # 编辑 .env 填入凭据
-docker-compose up -d
+docker compose up -d
 ```
 
 ---
@@ -52,30 +56,35 @@ docker-compose up -d
 
 | 工具 | 功能 |
 |------|------|
-| `city_lookup` | 城市搜索 (名称/坐标/LocationID) |
-| `poi_lookup` | POI搜索 (景点/车站/机场) |
-| `poi_range` | 周边POI搜索 (指定半径) |
+| `city_lookup` | 城市搜索 (名称/坐标/LocationID)，返回 LocationID 供其他工具使用 |
+| `poi_lookup` | POI 搜索 (景点 `scenic` / 潮汐站 `TSTA`) |
+| `poi_range` | 周边 POI 搜索 (指定半径) |
 
-### Weather Tools (天气预报)
+### Weather Tools (天气预报，weather v1)
 
 | 工具 | 功能 |
 |------|------|
 | `weather_now` | 实时天气 |
 | `weather_daily` | 每日预报 (3d/7d/10d/15d/30d) |
 | `weather_hourly` | 逐小时预报 (24h/72h/168h) |
-| `grid_weather_now` | 格点实时天气 (3-5km分辨率) |
-| `grid_weather_daily` | 格点每日预报 (3d/7d) |
-| `grid_weather_hourly` | 格点逐小时预报 (24h/72h) |
+
+> v1 为 1 公里分辨率，参数为经纬度；传入 LocationID 时会先自动解析为坐标。
+
+### Alerts Tools (灾害预警)
+
+| 工具 | 功能 |
+|------|------|
+| `alerts_now` | 指定坐标当前生效的官方天气预警（台风/暴雨/大风等） |
 
 ### Minutely/Air/Astronomy Tools
 
 | 工具 | 功能 |
 |------|------|
-| `minutely_precipitation` | 分钟级降水 (未来2小时, 仅中国) |
-| `indices_forecast` | 生活指数 (穿衣/洗车/紫外线等16项) |
+| `minutely_precipitation` | 分钟级降水 (未来 2 小时, 仅中国) |
+| `indices_forecast` | 生活指数 (穿衣/洗车/紫外线等 16 项) |
 | `air_now` | 实时空气质量 (按坐标) |
-| `air_hourly` | 24小时空气质量预报 |
-| `air_daily` | 3天空气质量预报 |
+| `air_hourly` | 24 小时空气质量预报 |
+| `air_daily` | 3 天空气质量预报 |
 | `air_station` | 监测站空气质量数据 |
 | `astronomy_sun` | 日出日落 |
 | `astronomy_moon` | 月相月升月落 |
@@ -94,6 +103,20 @@ docker-compose up -d
 | 7 | 紫外线指数 | 15 | 钓鱼指数 |
 | 8 | 空气污染扩散指数 | 16 | 防晒指数 |
 
+### 关于返回值
+
+每个工具都声明了 `output_schema`，因此 MCP 客户端拿到的 `CallToolResult`：
+
+- `structured_content` — 结构化 dict（推荐读取）
+- `data` — 解析后的结构化模型（声明了 output schema 时不再是裸 dict）
+- `content[0].text` — JSON 字符串
+
+主要字段说明：
+
+- `humidity` / `cloudCover` 为 **0-1 小数**，不是百分比
+- `unit="i"` 时温度用 `°F`、风速用 `km/h`、气压用 `inHg`、能见度用 `mi`
+- 预警的 `severity` 取值：`extreme` / `severe` / `moderate` / `minor` / `unknown`
+
 ---
 
 ## MCP客户端连接
@@ -103,6 +126,7 @@ docker-compose up -d
 适用于同一主机上的客户端:
 
 ```python
+import asyncio
 from fastmcp import Client
 from fastmcp.client.transports import PythonStdioTransport
 
@@ -110,10 +134,10 @@ async def main():
     transport = PythonStdioTransport("server.py", args=["--stdio"], cwd="/path/to/mcp-weather")
     async with Client(transport) as client:
         result = await client.call_tool("weather_now", {"location": "101010100"})
-        print(result.data)
+        print(result.structured_content)
 
         result = await client.call_tool("city_lookup", {"location": "Beijing", "number": 3})
-        print(result.data)
+        print(result.structured_content)
 
 asyncio.run(main())
 ```
@@ -123,6 +147,7 @@ asyncio.run(main())
 容器默认使用HTTP模式运行，客户端连接:
 
 ```python
+import asyncio
 from fastmcp import Client
 
 async def main():
@@ -130,7 +155,7 @@ async def main():
     async with client as c:
         tools = await c.list_tools()
         result = await c.call_tool("weather_now", {"location": "101010100"})
-        print(result.data)
+        print(result.structured_content)
 
 asyncio.run(main())
 ```
@@ -145,12 +170,14 @@ asyncio.run(main())
 
 | 文件 | 说明 |
 |------|------|
-| `Dockerfile` | 容器镜像构建 |
+| `Dockerfile` | 容器镜像构建 (直接运行 venv 内解释器，不在启动时联网重建) |
 | `docker-compose.yaml` | Compose编排 (主机端口28001) |
 | `docker-run.sh` | 快速启动脚本 (主机端口8000) |
 | `.dockerignore` | 镜像构建排除 |
 
 ### 密钥注入方式
+
+镜像**不含** `keys/*.pem`，必须挂载并设置 `PRIVATE_KEY_PATH`。
 
 #### 方式1: 文件挂载 (推荐)
 
@@ -158,10 +185,10 @@ asyncio.run(main())
 docker run -d \
   -p 8000:8000 \
   -v $(pwd)/keys/ed25519-private.pem:/run/secrets/private_key.pem:ro \
+  -e PRIVATE_KEY_PATH=/run/secrets/private_key.pem \
   -e QWEATHER_API_HOST=https://xxx.qweatherapi.com \
   -e QWEATHER_KEY_ID=your-key-id \
   -e QWEATHER_PROJECT_ID=your-project-id \
-  -e PRIVATE_KEY_PATH=/run/secrets/private_key.pem \
   mcp-weather:latest
 ```
 
@@ -170,7 +197,7 @@ docker run -d \
 ```bash
 cp .env.example .env
 # 编辑 .env 填入凭据
-docker-compose up -d
+docker compose up -d
 ```
 
 ### 验证部署
@@ -181,6 +208,9 @@ docker ps | grep mcp-weather
 
 # 查看日志
 docker logs -f mcp-weather
+
+# 健康检查
+curl http://localhost:8000/.well-known/health
 
 # 测试连接 (主机端口8000, docker-compose则用28001)
 uv run python -c "
@@ -223,18 +253,23 @@ asyncio.run(test())
 ```
 mcp-weather/
 ├── apis/
-│   ├── __init__.py       # 包导出 (GeoAPI, WeatherAPI, MinutelyAPI)
-│   ├── base.py           # QWeatherAPI基类, JWT认证, 输入验证器
+│   ├── __init__.py       # 共享 HTTP 客户端 + 包导出
+│   ├── base.py           # QWeatherAPI基类, JWT认证, 输入验证器, 错误提示
 │   ├── geo.py            # GeoAPI (城市/POI搜索)
-│   ├── weather.py        # WeatherAPI (天气预报)
+│   ├── weather.py        # WeatherAPI (weather v1)
 │   ├── minutely.py       # 分钟级降水/空气质量/天文API
+│   ├── alerts.py         # AlertAPI (weatheralert v1)
 │   └── schemas.py        # Pydantic模型预留
 ├── keys/
 │   ├── ed25519-private.pem   # 私钥 (gitignored)
 │   └── ed25519-public.pem    # 公钥
 ├── tests/
-│   └── test_api.py       # 完整测试套件 (~61测试)
-├── server.py             # MCP服务器入口 (18个工具)
+│   ├── test_units.py     # 离线单元测试 (无网络)
+│   ├── test_integration.py   # 真实 API 集成测试
+│   ├── test_server_validation.py  # 协议层错误校验
+│   └── test_health.py    # HTTP 健康检查
+├── .github/workflows/ci.yml  # CI (lint + 离线测试)
+├── server.py             # MCP服务器入口 (16个工具)
 ├── config.py             # pydantic-settings配置管理
 ├── test_client.py        # 简单MCP客户端示例
 ├── pyproject.toml        # uv项目配置
@@ -255,19 +290,36 @@ mcp-weather/
 ## 测试
 
 ```bash
-uv run python tests/test_api.py
+uv run pytest -m "not integration"   # 离线单元测试（无需凭据、不消耗配额）
+uv run pytest -m integration         # 真实 API 集成测试（消耗配额）
+uv run ruff check .                  # 代码检查
 ```
+
+---
+
+## 从旧版本升级
+
+| 变化 | 影响 |
+|------|------|
+| 天气工具从 v7 迁移到 v1 | 返回值结构变化：`temp` → `temperature`，湿度为 0-1 小数；v7 已于 2027-08-01 停服 |
+| `grid_weather_*` 三个工具已移除 | v1 天气本身即 1 公里分辨率，直接使用 `weather_*` |
+| 新增 `alerts_now` | 预警 v7 已于 2026-10-01 停服，改用 weatheralert v1 |
+| `lang` 传入未知值会报错 | 以前会静默回退为英文 |
+| 坐标统一取整到 2 位小数 | 与和风天气要求一致 |
+| HTTP 默认监听 `127.0.0.1` | 需要对外暴露时设置 `MCP_HOST=0.0.0.0` |
 
 ---
 
 ## 下游API文档
 
+- [天气 v1](https://dev.qweather.com/docs/api/weather/)
+- [天气预警](https://dev.qweather.com/docs/api/warning/)
 - [GeoAPI](https://dev.qweather.com/docs/api/geoapi/)
-- [WeatherAPI](https://dev.qweather.com/docs/api/weather/)
-- [Minutely API](https://dev.qweather.com/docs/api/minutely/)
-- [Air Quality API](https://dev.qweather.com/docs/api/air-quality/)
-- [Astronomy API](https://dev.qweather.com/docs/api/astronomy/)
+- [分钟预报](https://dev.qweather.com/docs/api/minutely/)
+- [空气质量 API](https://dev.qweather.com/docs/api/air-quality/)
+- [天文 API](https://dev.qweather.com/docs/api/astronomy/)
 - [认证文档 (JWT)](https://dev.qweather.com/docs/configuration/authentication/)
 - [错误码](https://dev.qweather.com/docs/resource/error-code/)
+- [已弃用接口清单](https://dev.qweather.com/docs/deprecated/)
 - [最佳实践 - 缓存](https://dev.qweather.com/docs/best-practices/cache/)
 - [最佳实践 - 不要假设](https://dev.qweather.com/docs/best-practices/no-assumptions/)

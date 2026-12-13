@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    name: Unit tests + lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Unit tests (no network, no credentials)
+        run: uv run pytest -m "not integration"
+
+  integration:
+    name: Integration tests
+    # Needs live QWeather credentials. `secrets` cannot be evaluated in a job-level
+    # `if`, so the secrets are checked in a step and a job output gates the tests.
+    # Without secrets the job is a no-op instead of failing.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Check for credentials
+        id: creds
+        env:
+          QWEATHER_API_HOST: ${{ secrets.QWEATHER_API_HOST }}
+        run: |
+          if [ -n "$QWEATHER_API_HOST" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::QWeather secrets are not configured; skipping integration tests."
+          fi
+
+      - name: Install dependencies
+        if: steps.creds.outputs.available == 'true'
+        run: uv sync --frozen --extra dev
+
+      # Written with a heredoc that keeps the key's newlines intact, and never echoed.
+      - name: Restore credentials
+        if: steps.creds.outputs.available == 'true'
+        env:
+          QWEATHER_API_HOST: ${{ secrets.QWEATHER_API_HOST }}
+          QWEATHER_KEY_ID: ${{ secrets.QWEATHER_KEY_ID }}
+          QWEATHER_PROJECT_ID: ${{ secrets.QWEATHER_PROJECT_ID }}
+          QWEATHER_PRIVATE_KEY: ${{ secrets.QWEATHER_PRIVATE_KEY }}
+        run: |
+          umask 077
+          mkdir -p keys
+          printf '%s\n' "$QWEATHER_PRIVATE_KEY" > keys/ed25519-private.pem
+          {
+            echo "QWEATHER_API_HOST=$QWEATHER_API_HOST"
+            echo "QWEATHER_KEY_ID=$QWEATHER_KEY_ID"
+            echo "QWEATHER_PROJECT_ID=$QWEATHER_PROJECT_ID"
+          } > .env
+
+      - name: Integration tests
+        if: steps.creds.outputs.available == 'true'
+        run: uv run pytest -m integration
+
+      - name: Remove credentials
+        if: always() && steps.creds.outputs.available == 'true'
+        run: rm -f .env keys/ed25519-private.pem

@@ -182,15 +182,25 @@ fi
 
 echo "Starting MCP Weather container on port $PORT..."
 
-# Create secrets directory if it doesn't exist
-mkdir -p "$SCRIPT_DIR/.docker-secrets"
+# Resolve the key path once, so a relative and an absolute PRIVATE_KEY_PATH both
+# produce a valid volume spec (and a missing file fails before docker runs).
+if [[ ! -f "$PRIVATE_KEY_PATH" ]]; then
+    echo -e "${RED}Error: private key not found at $PRIVATE_KEY_PATH${NC}"
+    exit 1
+fi
+PRIVATE_KEY_ABS="$(cd "$(dirname "$PRIVATE_KEY_PATH")" && pwd)/$(basename "$PRIVATE_KEY_PATH")"
 
-# Run container
+# Run container.
+# PRIVATE_KEY_PATH is required: the image excludes keys/*.pem, so without this
+# the server would look for a key that is not there.
 docker run \
     --name mcp-weather \
     $DETACH \
     -p "${PORT}:8000" \
-    -v "${SCRIPT_DIR}/${PRIVATE_KEY_PATH}:/run/secrets/private_key.pem:ro" \
+    -v "${PRIVATE_KEY_ABS}:/run/secrets/private_key.pem:ro" \
+    -e PRIVATE_KEY_PATH=/run/secrets/private_key.pem \
+    -e MCP_HOST=0.0.0.0 \
+    -e MCP_PORT=8000 \
     -e QWEATHER_API_HOST \
     -e QWEATHER_KEY_ID \
     -e QWEATHER_PROJECT_ID \
