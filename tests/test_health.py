@@ -75,4 +75,4 @@ def test_mcp_endpoint_serves_tools(server):
     import asyncio
 
     tools = asyncio.run(list_tools())
-    assert len(tools) == 16
+    assert len(tools) == 18

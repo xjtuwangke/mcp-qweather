@@ -36,14 +36,12 @@ uvicorn_logger.addHandler(uvicorn_handler)
 uvicorn_logger.setLevel(logging.INFO)
 
 from fastmcp import FastMCP  # noqa: E402
-from fastmcp.server.middleware.caching import (  # noqa: E402
-    CallToolSettings,
-    ResponseCachingMiddleware,
-)
+from fastmcp.server.middleware.caching import CallToolSettings  # noqa: E402
 
 from apis import (  # noqa: E402
     AlertAPI,
     GeoAPI,
+    HistoryAPI,
     MinutelyAPI,
     WeatherAPI,
     close_shared_http_client,
@@ -62,6 +60,7 @@ from apis.base import (  # noqa: E402
     validate_unit,
 )
 from config import settings  # noqa: E402
+from middleware import ResilientCacheMiddleware  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -119,10 +118,45 @@ OUTPUT_POI = {
     "required": ["code"],
 }
 
+OUTPUT_TOP_CITY = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "topCityList": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "id": {"type": "string"},
+                    "lat": {"type": "string"},
+                    "lon": {"type": "string"},
+                    "adm1": {"type": "string"},
+                    "adm2": {"type": "string"},
+                    "country": {"type": "string"},
+                    "tz": {"type": "string"},
+                },
+            },
+        },
+    },
+    "required": ["code"],
+}
+
+OUTPUT_WEATHER_HISTORY = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "weatherDaily": {"type": "object"},
+        "weatherHourly": {"type": "array", "items": OBJECT},
+    },
+    "required": ["code"],
+}
+
 OUTPUT_WEATHER_NOW = {
     "type": "object",
     "properties": {
         "location": {"type": "string"},
+        "attributions": {"type": "array", "items": {"type": "string"}},
         "now": {
             "type": "object",
             "properties": {
@@ -153,6 +187,7 @@ OUTPUT_WEATHER_DAILY = {
     "type": "object",
     "properties": {
         "location": {"type": "string"},
+        "attributions": {"type": "array", "items": {"type": "string"}},
         "daily": {
             "type": "array",
             "items": {
@@ -179,6 +214,7 @@ OUTPUT_WEATHER_HOURLY = {
     "type": "object",
     "properties": {
         "location": {"type": "string"},
+        "attributions": {"type": "array", "items": {"type": "string"}},
         "hourly": {
             "type": "array",
             "items": {
@@ -203,6 +239,7 @@ OUTPUT_ALERTS = {
     "type": "object",
     "properties": {
         "location": {"type": "string"},
+        "attributions": {"type": "array", "items": {"type": "string"}},
         "zeroResult": {"type": "boolean"},
         "count": {"type": "integer"},
         "alerts": {
@@ -220,6 +257,8 @@ OUTPUT_ALERTS = {
                     "certainty": {"type": "string"},
                     "headline": {"type": "string"},
                     "description": {"type": "string"},
+                    "criteria": {"type": ["string", "null"]},
+                    "responseTypes": {"type": "array", "items": {"type": "string"}},
                     "instruction": {"type": "string"},
                     "expireTime": {"type": "string"},
                 },
@@ -287,23 +326,6 @@ async def lifespan(_server: FastMCP):
         logger.info("Closed shared HTTP client")
 
 
-class ResilientCacheMiddleware(ResponseCachingMiddleware):
-    """Response caching that never fails a tool call.
-
-    The upstream middleware lets any cache-backend error (a failed `get`/`put`,
-    an unserialisable result) propagate to the caller, which turns a caching
-    problem into a spurious tool failure. Here the cache is best-effort: on any
-    error we fall back to executing the tool and skip storing the result.
-    """
-
-    async def on_call_tool(self, context, call_next):
-        try:
-            return await super().on_call_tool(context, call_next)
-        except Exception:
-            logger.warning("Response cache failed for %r; bypassing cache", context.message.name)
-            return await call_next(context)
-
-
 mcp = FastMCP(
     "Weather MCP",
     instructions=(
@@ -321,11 +343,14 @@ mcp = FastMCP(
 # clients to cache. Read-only data only, so this is safe.
 #
 # `ResilientCacheMiddleware` is used instead of the stock class: a cache-backend
-# failure must never surface as a tool error.
+# failure must never surface as a tool error. `enabled` is set explicitly
+# because a ttl of 0 does not disable caching upstream — it stores entries that
+# expire immediately and still answers the second call from the cache.
 mcp.add_middleware(
     ResilientCacheMiddleware(
         call_tool_settings=CallToolSettings(
             ttl=max(0, settings.cache_ttl),
+            enabled=settings.cache_ttl > 0,
         )
     )
 )
@@ -334,6 +359,7 @@ geo_api = GeoAPI()
 weather_api = WeatherAPI()
 minutely_api = MinutelyAPI()
 alert_api = AlertAPI()
+history_api = HistoryAPI()
 
 
 # =============================================================================
@@ -426,6 +452,27 @@ async def poi_range(
     )
 
 
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_TOP_CITY)
+async def top_city(
+    range: str | None = None,
+    number: int = 10,
+    lang: Lang | None = None,
+) -> dict:
+    """Most popular cities, globally or within one country.
+
+    Args:
+        range: ISO 3166 alpha-2 country code to restrict results (e.g. "cn", "us").
+            Omit for the global list.
+        number: Maximum number of cities, 1-20.
+        lang: 'zh' or 'en'.
+
+    Returns:
+        {"code": "200", "topCityList": [{"name", "id", "lat", "lon", "adm1",
+         "adm2", "country", "tz", ...}]} — ids can be passed to the weather tools.
+    """
+    return await geo_api.top_city(range, validate_number(number), validate_lang(lang))
+
+
 # =============================================================================
 # Weather tools
 # =============================================================================
@@ -433,7 +480,10 @@ async def poi_range(
 
 @mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_WEATHER_NOW)
 async def weather_now(
-    location: str, lang: Lang | None = None, unit: Unit | None = None
+    location: str,
+    lang: Lang | None = None,
+    unit: Unit | None = None,
+    local_time: bool | None = None,
 ) -> dict:
     """Current conditions: temperature, feels-like, humidity, wind, pressure, visibility, UV.
 
@@ -441,16 +491,19 @@ async def weather_now(
         location: LocationID (e.g. "101010100") or 'lon,lat' (e.g. "116.41,39.92").
         lang: 'zh' or 'en'.
         unit: 'm' metric (default) or 'i' imperial.
+        local_time: Return times in the place's local time instead of UTC.
 
     Returns:
         {"location": "...", "now": {"observedAt", "temperature", "feelsLike",
          "temperatureUnit", "conditionCode", "conditionText", "humidity" (0-1),
          "wind": {"directionDegree", "directionCompass", "scale", "speed", "speedUnit"},
-         "windGust", "precipitation": {"amount", "unit", "type", "probability"},
+         "windGust", "precipitation": {"amount", "unit", "type", "intensity", "probability"},
          "pressure", "pressureUnit", "visibility", "visibilityUnit", "dewPoint",
          "cloudCover" (0-1), "uvIndex"}}
     """
-    return await weather_api.weather_now(location, validate_lang(lang), validate_unit(unit))
+    return await weather_api.weather_now(
+        location, validate_lang(lang), validate_unit(unit), local_time
+    )
 
 
 @mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_WEATHER_DAILY)
@@ -459,15 +512,17 @@ async def weather_daily(
     days: Days = "7d",
     lang: Lang | None = None,
     unit: Unit | None = None,
+    local_time: bool | None = None,
 ) -> dict:
     """Daily forecast with daytime/nighttime conditions and sun/moon times.
 
     Args:
         location: LocationID or 'lon,lat'.
-        days: One of "3d", "7d", "10d", "15d", "30d". Values above 10 days are
-            answered with the API's 10-day maximum.
+        days: One of "3d", "7d", "10d", "15d", "30d". The API returns up to 30 days.
         lang: 'zh' or 'en'.
         unit: 'm' metric (default) or 'i' imperial.
+        local_time: Return times in the place's local time instead of UTC.
+            Dates are local calendar days by default; pass false for UTC instants.
 
     Returns:
         {"location": "...", "daily": [{"date", "tempMax", "tempMin", "tempAvg",
@@ -477,7 +532,7 @@ async def weather_daily(
          "astro": {"sunrise", "sunset", "moonrise", "moonset", "moonPhase", ...}}]}
     """
     return await weather_api.weather_daily(
-        location, days, validate_lang(lang), validate_unit(unit)
+        location, days, validate_lang(lang), validate_unit(unit), local_time
     )
 
 
@@ -487,6 +542,7 @@ async def weather_hourly(
     hours: Hours = "24h",
     lang: Lang | None = None,
     unit: Unit | None = None,
+    local_time: bool | None = None,
 ) -> dict:
     """Hourly forecast.
 
@@ -495,6 +551,7 @@ async def weather_hourly(
         hours: One of "24h", "72h", "168h". The API supports up to 240 hours.
         lang: 'zh' or 'en'.
         unit: 'm' metric (default) or 'i' imperial.
+        local_time: Return times in the place's local time instead of UTC.
 
     Returns:
         {"location": "...", "hourly": [{"forecastTime", "temperature", "feelsLike",
@@ -502,7 +559,34 @@ async def weather_hourly(
          "precipitation", "pressure", "visibility", "dewPoint", "cloudCover", "uvIndex"}]}
     """
     return await weather_api.weather_hourly(
-        location, hours, validate_lang(lang), validate_unit(unit)
+        location, hours, validate_lang(lang), validate_unit(unit), local_time
+    )
+
+
+@mcp.tool(annotations=READ_ONLY, output_schema=OUTPUT_WEATHER_HISTORY)
+async def weather_history(
+    location_id: str,
+    date: str,
+    lang: Lang | None = None,
+    unit: Unit | None = None,
+) -> dict:
+    """Observed weather for one past day (Time Machine, last 10 days).
+
+    Args:
+        location_id: LocationID from city_lookup (e.g. "101010100"). Coordinates
+            are not accepted by this endpoint.
+        date: 'yyyyMMdd', a date within the last 10 days and not today.
+        lang: 'zh' or 'en'.
+        unit: 'm' metric (default) or 'i' imperial.
+
+    Returns:
+        {"code": "200", "weatherDaily": {"date", "sunrise", "sunset", "tempMax",
+         "tempMin", "humidity", "precip", "pressure", ...},
+         "weatherHourly": [{"time", "temp", "icon", "text", "wind360", "windDir",
+         "windScale", "windSpeed", "humidity", "precip", "pressure"}]}
+    """
+    return await history_api.weather_history(
+        location_id, validate_date(date), validate_lang(lang), validate_unit(unit)
     )
 
 
@@ -567,10 +651,10 @@ async def indices_forecast(
 
     Args:
         location: LocationID or 'lon,lat'.
-        type: Comma-separated index IDs 1-16. 1=Sports, 2=Car Wash, 3=Clothing,
-            4=Cold, 5=Exercise, 6=Tourism, 7=UV, 8=Air Pollution Diffusion,
-            9=AC, 10=Allergy, 11=Sunglasses, 12=Makeup, 13=Drying,
-            14=Traffic, 15=Fishing, 16=Sunscreen.
+        type: Comma-separated index IDs 1-16, or "0" for all. 1=Sports,
+            2=Car Wash, 3=Clothing, 4=Fishing, 5=UV, 6=Tourism, 7=Allergy,
+            8=Comfort, 9=Cold/Flu, 10=Air Pollution Diffusion, 11=AC,
+            12=Sunglasses, 13=Makeup, 14=Drying, 15=Traffic, 16=Sunscreen.
         days: "1d" or "3d".
         lang: 'zh' or 'en'.
 

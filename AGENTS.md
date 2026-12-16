@@ -18,6 +18,7 @@ A **Weather MCP (Model Context Protocol) Server** built with **FastMCP** that wr
 │   ├── base.py                  # QWeatherAPI base class, JWT auth, validators, error hints
 │   ├── geo.py                   # GeoAPI — city_lookup, poi_lookup, poi_range
 │   ├── weather.py               # WeatherAPI — weather v1 current/daily/hourly + response normalizers
+│   ├── history.py               # HistoryAPI — time machine historical weather (v7)
 │   ├── minutely.py              # MinutelyAPI — precipitation, AQI, astronomy, indices
 │   ├── alerts.py                # AlertAPI — weatheralert v1 current alerts
 │   └── schemas.py               # Empty placeholder for Pydantic models
@@ -27,10 +28,12 @@ A **Weather MCP (Model Context Protocol) Server** built with **FastMCP** that wr
 ├── tests/
 │   ├── helpers.py               # Shared helpers (result_data)
 │   ├── test_units.py            # Offline unit tests — validators/normalizers (no network)
+│   ├── test_middleware.py       # Offline tests for ResilientCacheMiddleware (no network)
 │   ├── test_integration.py      # Live API integration tests (marked `integration`)
 │   ├── test_server_validation.py# Protocol-level error surface (marked `integration`)
 │   └── test_health.py           # HTTP mode health endpoint (marked `integration`)
-├── server.py                    # MCP server entry point — 16 tools, 2 transport modes
+├── server.py                    # MCP server entry point — 18 tools, 2 transport modes
+├── middleware.py                # ResilientCacheMiddleware (best-effort response cache)
 ├── config.py                    # pydantic-settings configuration + fail-fast credential checks
 ├── test_client.py               # Simple MCP client example
 ├── pyproject.toml               # uv project config, pytest + ruff settings
@@ -71,8 +74,9 @@ Bind address and port come from config: `MCP_HOST` (default `127.0.0.1`) and `MC
 
 ```
 QWeatherAPI (apis/base.py)
-├── GeoAPI (apis/geo.py)       — city/POI search
+├── GeoAPI (apis/geo.py)       — city/POI search, top cities
 ├── WeatherAPI (apis/weather.py) — weather v1 current/daily/hourly
+├── HistoryAPI (apis/history.py) — time machine historical weather
 ├── MinutelyAPI (apis/minutely.py) — precipitation, AQI, astronomy, indices
 └── AlertAPI (apis/alerts.py)  — weatheralert v1
 ```
@@ -88,6 +92,7 @@ QWeather is retiring old endpoints. **As of 2026-12:**
 | Air quality | `/airquality/v1/*` | current; v7 air retired 2026-06-01 |
 | Weather alerts | `/weatheralert/v1/current/{lat}/{lon}` | current; v7 retired 2026-10-01 |
 | Geo (city/POI) | `/geo/v2/*` | current |
+| Time machine (history) | `/v7/historical/weather` | current (not on the deprecated list); LocationID only, last 10 days excl. today |
 | Astronomy | `/v7/astronomy/*` | current (not on the deprecated list) |
 | Indices | `/v7/indices/{days}` | current (not on the deprecated list) |
 | Minutely precipitation | `/v7/minutely/5m` | current (not on the deprecated list) |
@@ -153,10 +158,10 @@ Credentials are **not** validated at import time (so offline tests work), but
   (QWeather bills per request and asks clients to cache)
 - Server-level `instructions` explain the resolve-then-query workflow to the model
 
-### 16 MCP Tools
+### 18 MCP Tools
 
-**Geo (3)**: `city_lookup`, `poi_lookup`, `poi_range`
-**Weather (3)**: `weather_now`, `weather_daily`, `weather_hourly`
+**Geo (4)**: `city_lookup`, `poi_lookup`, `poi_range`, `top_city`
+**Weather (4)**: `weather_now`, `weather_daily`, `weather_hourly`, `weather_history`
 **Alerts (1)**: `alerts_now`
 **Minutely/Air/Astro (9)**: `minutely_precipitation`, `indices_forecast`, `air_now`, `air_hourly`, `air_daily`, `air_station`, `astronomy_sun`, `astronomy_moon`, `solar_elevation_angle`
 

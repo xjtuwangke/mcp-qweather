@@ -58,11 +58,15 @@ class MinutelyAPI(QWeatherAPI):
         if not (isinstance(type, str) and type.strip()):
             raise ValueError("type is required, e.g. '3' for the clothing index or '1,2,3'")
         type_ids = [part.strip() for part in type.split(",") if part.strip()]
-        if not all(part.isdigit() and 1 <= int(part) <= 16 for part in type_ids):
+        # 0 = all index types (16). It must be passed alone.
+        if not all(part.isdigit() and 0 <= int(part) <= 16 for part in type_ids):
             raise ValueError(
-                f"Invalid index type(s): '{type}'. Use comma-separated IDs from 1 to 16 "
-                "(1=Sports, 2=Car Wash, 3=Clothing, 7=UV, ...)."
+                f"Invalid index type(s): '{type}'. Use comma-separated IDs from 1 to 16, "
+                "or 0 for all types (0 cannot be combined). "
+                "(1=Sports, 2=Car Wash, 3=Clothing, 4=Fishing, 5=UV, ...)."
             )
+        if "0" in type_ids and len(type_ids) > 1:
+            raise ValueError("type=0 (all indices) cannot be combined with other type IDs")
         if days not in ("1d", "3d"):
             raise ValueError(f"Invalid days value: '{days}'. Must be '1d' or '3d'")
         params = {"location": _location(location), "type": ",".join(type_ids)}

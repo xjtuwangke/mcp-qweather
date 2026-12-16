@@ -61,6 +61,7 @@ class AlertAPI(QWeatherAPI):
         alerts = [self._normalize_alert(alert) for alert in data.get("alerts") or []]
         return {
             "location": f"{lon},{lat}",
+            "attributions": list(metadata.get("attributions") or []),
             "zeroResult": bool(metadata.get("zeroResult", not alerts)),
             "alerts": alerts,
             "count": len(alerts),
@@ -89,5 +90,7 @@ class AlertAPI(QWeatherAPI):
             "icon": alert.get("icon"),
             "headline": alert.get("headline"),
             "description": alert.get("description"),
+            "criteria": alert.get("criteria"),
+            "responseTypes": alert.get("responseTypes") or [],
             "instruction": alert.get("instruction"),
         }

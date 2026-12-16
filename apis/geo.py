@@ -103,6 +103,26 @@ class GeoAPI(QWeatherAPI):
             params["lang"] = lang
         return await self._request("/geo/v2/poi/lookup", params)
 
+    async def top_city(
+        self,
+        range: str = None,
+        number: int = 10,
+        lang: str = None,
+    ) -> dict:
+        """Popular cities, optionally restricted to a country.
+
+        Docs: https://dev.qweather.com/docs/api/geoapi/top-city/
+        """
+        params = {"number": validate_number(number)}
+        if range:
+            from apis.base import validate_country_code
+
+            params["range"] = validate_country_code(range)
+        lang = validate_lang(lang)
+        if lang:
+            params["lang"] = lang
+        return await self._request("/geo/v2/city/top", params)
+
     async def poi_range(
         self,
         location: str,

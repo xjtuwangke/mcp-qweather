@@ -33,12 +33,14 @@ async def close_shared_http_client() -> None:
 
 from .alerts import AlertAPI  # noqa: E402
 from .geo import GeoAPI  # noqa: E402
+from .history import HistoryAPI  # noqa: E402
 from .minutely import MinutelyAPI  # noqa: E402
 from .weather import WeatherAPI  # noqa: E402
 
 __all__ = [
     "AlertAPI",
     "GeoAPI",
+    "HistoryAPI",
     "MinutelyAPI",
     "WeatherAPI",
     "close_shared_http_client",

@@ -28,8 +28,10 @@ from apis.base import (
 
 logger = logging.getLogger(__name__)
 
-# QWeather v1 caps, documented at /docs/api/weather/
-MAX_DAILY_DAYS = 10
+# QWeather v1 caps, documented at /docs/api/weather/. The daily forecast used
+# to be capped at 10 days in this client even though the upstream endpoint has
+# answered up to 30 days since it launched (verified live).
+MAX_DAILY_DAYS = 30
 MAX_HOURLY_HOURS = 240
 
 KPH_PER_MPS = 3.6
@@ -87,9 +89,14 @@ class _Units:
         amount = _value_of(precip.get("amount"))
         if amount is not None:
             amount = round(amount / MM_PER_INCH, 3) if self.imperial else round(amount, 2)
+        intensity = _value_of(precip.get("intensity"))
+        if intensity is not None:
+            intensity = round(intensity / MM_PER_INCH, 3) if self.imperial else round(intensity, 2)
         return {
             "amount": amount,
             "unit": "in" if self.imperial else "mm",
+            "intensity": intensity,
+            "intensityUnit": "in/h" if self.imperial else "mm/h",
             "type": precip.get("type"),
             "probability": _value_of(precip.get("probability")),
         }
@@ -133,6 +140,12 @@ def _astro(astro: dict | None) -> dict:
     return {key: astro.get(key) for key in keys}
 
 
+def _attributions(data: dict) -> list[str]:
+    """QWeather's data attribution strings; the licence asks to show them with the data."""
+    metadata = data.get("metadata") or {}
+    return list(metadata.get("attributions") or [])
+
+
 class WeatherAPI(QWeatherAPI):
     """QWeather weather v1 — current conditions, daily and hourly forecasts.
 
@@ -156,7 +169,9 @@ class WeatherAPI(QWeatherAPI):
         match = results[0]
         return city_id, float(match["lat"]), float(match["lon"])
 
-    async def weather_now(self, location: str, lang: str = None, unit: str = None) -> dict:
+    async def weather_now(
+        self, location: str, lang: str = None, unit: str = None, local_time: bool | None = None
+    ) -> dict:
         """Get current conditions for a location.
 
         Docs: https://dev.qweather.com/docs/api/weather/weather-current/
@@ -164,11 +179,17 @@ class WeatherAPI(QWeatherAPI):
         units = _Units(unit == "i")
         label, lat, lon = await self._resolve_location(location)
         params = {}
+        if local_time is not None:
+            params["localTime"] = "true" if local_time else "false"
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
         data = await self._request(f"/weather/v1/current/{lat}/{lon}", params)
-        return {"location": label, "now": self._normalize_current(data, units)}
+        return {
+            "location": label,
+            "attributions": _attributions(data),
+            "now": self._normalize_current(data, units),
+        }
 
     @staticmethod
     def _normalize_current(data: dict, units: _Units) -> dict:
@@ -194,7 +215,12 @@ class WeatherAPI(QWeatherAPI):
         }
 
     async def weather_daily(
-        self, location: str, days: str = "7d", lang: str = None, unit: str = None
+        self,
+        location: str,
+        days: str = "7d",
+        lang: str = None,
+        unit: str = None,
+        local_time: bool | None = None,
     ) -> dict:
         """Get a daily forecast (1-``QWEATHER_DAILY_LIMIT`` days).
 
@@ -204,12 +230,19 @@ class WeatherAPI(QWeatherAPI):
         count = _parse_count(days, "d", QWEATHER_DAILY_LIMIT, "days")
         label, lat, lon = await self._resolve_location(location)
         params = {"days": min(count, MAX_DAILY_DAYS)}
+        # Forecast days are local calendar days (00:00 in the queried place).
+        # The upstream returns them as UTC instants unless asked otherwise, so
+        # `forecastStartTime[:10]` would be the previous date east of Greenwich
+        # (e.g. 2026-12-15T16:00Z for Beijing's 2026-12-16). Request local time
+        # unless the caller explicitly wants UTC.
+        params["localTime"] = "false" if local_time is False else "true"
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
         data = await self._request(f"/weather/v1/daily/{lat}/{lon}", params)
         return {
             "location": label,
+            "attributions": _attributions(data),
             "daily": [self._normalize_daily(day, units) for day in data.get("days", [])],
         }
 
@@ -245,7 +278,12 @@ class WeatherAPI(QWeatherAPI):
         }
 
     async def weather_hourly(
-        self, location: str, hours: str = "24h", lang: str = None, unit: str = None
+        self,
+        location: str,
+        hours: str = "24h",
+        lang: str = None,
+        unit: str = None,
+        local_time: bool | None = None,
     ) -> dict:
         """Get an hourly forecast (1-``QWEATHER_HOURLY_LIMIT`` hours).
 
@@ -255,12 +293,15 @@ class WeatherAPI(QWeatherAPI):
         count = _parse_count(hours, "h", QWEATHER_HOURLY_LIMIT, "hours")
         label, lat, lon = await self._resolve_location(location)
         params = {"hours": count}
+        if local_time is not None:
+            params["localTime"] = "true" if local_time else "false"
         lang = validate_lang(lang)
         if lang:
             params["lang"] = lang
         data = await self._request(f"/weather/v1/hourly/{lat}/{lon}", params)
         return {
             "location": label,
+            "attributions": _attributions(data),
             "hourly": [self._normalize_hourly(hour, units) for hour in data.get("hours", [])],
         }
 

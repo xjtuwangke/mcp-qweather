@@ -4,7 +4,7 @@
 
 ## 特性
 
-- **16 个工具** — 天气、地理、空气质量、天文、**灾害预警**等数据查询
+- **18 个工具** — 天气、地理、空气质量、天文、**灾害预警**、历史天气等数据查询
 - **最新 API 版本** — 天气使用 v1、空气质量使用 v1、预警使用 weatheralert v1（旧 v7 接口已陆续停服）
 - **面向 Agent 设计** — 参数带枚举、工具带 output schema 与只读注解、错误信息可直接指导下一步动作
 - **JWT 认证** — Ed25519 签名保障安全，令牌进程内共享
@@ -59,16 +59,19 @@ docker compose up -d
 | `city_lookup` | 城市搜索 (名称/坐标/LocationID)，返回 LocationID 供其他工具使用 |
 | `poi_lookup` | POI 搜索 (景点 `scenic` / 潮汐站 `TSTA`) |
 | `poi_range` | 周边 POI 搜索 (指定半径) |
+| `top_city` | 热门城市列表 (全球或指定国家) |
 
 ### Weather Tools (天气预报，weather v1)
 
 | 工具 | 功能 |
 |------|------|
 | `weather_now` | 实时天气 |
-| `weather_daily` | 每日预报 (3d/7d/10d/15d/30d) |
+| `weather_daily` | 每日预报 (3d/7d/10d/15d/30d，最多 30 天) |
 | `weather_hourly` | 逐小时预报 (24h/72h/168h) |
+| `weather_history` | 时光机：最近 10 天内某一天的历史天气 (仅 LocationID) |
 
 > v1 为 1 公里分辨率，参数为经纬度；传入 LocationID 时会先自动解析为坐标。
+> `weather_daily` 的 `date` 默认是地点当地日历日（请求带 `localTime=true`）；所有天气工具都支持 `local_time` 参数。
 
 ### Alerts Tools (灾害预警)
 
@@ -90,18 +93,18 @@ docker compose up -d
 | `astronomy_moon` | 月相月升月落 |
 | `solar_elevation_angle` | 太阳高度角/方位角 |
 
-### indices_forecast 指数类型
+### indices_forecast 指数类型（`type=0` 表示全部）
 
 | ID | 类型 | ID | 类型 |
 |----|------|----|------|
-| 1 | 运动指数 | 9 | 空调开启指数 |
-| 2 | 洗车指数 | 10 | 过敏指数 |
-| 3 | 穿衣指数 | 11 | 太阳镜指数 |
-| 4 | 感冒指数 | 12 | 化妆指数 |
-| 5 | 晨练指数 | 13 | 晾晒指数 |
-| 6 | 旅游指数 | 14 | 交通指数 |
-| 7 | 紫外线指数 | 15 | 钓鱼指数 |
-| 8 | 空气污染扩散指数 | 16 | 防晒指数 |
+| 1 | 运动指数 | 9 | 感冒指数 |
+| 2 | 洗车指数 | 10 | 空气污染扩散指数 |
+| 3 | 穿衣指数 | 11 | 空调开启指数 |
+| 4 | 钓鱼指数 | 12 | 太阳镜指数 |
+| 5 | 紫外线指数 | 13 | 化妆指数 |
+| 6 | 旅游指数 | 14 | 晾晒指数 |
+| 7 | 过敏指数 | 15 | 交通指数 |
+| 8 | 舒适度指数 | 16 | 防晒指数 |
 
 ### 关于返回值
 
@@ -269,7 +272,8 @@ mcp-weather/
 │   ├── test_server_validation.py  # 协议层错误校验
 │   └── test_health.py    # HTTP 健康检查
 ├── .github/workflows/ci.yml  # CI (lint + 离线测试)
-├── server.py             # MCP服务器入口 (16个工具)
+├── server.py             # MCP服务器入口 (18个工具)
+├── middleware.py         # ResilientCacheMiddleware (失败不重跑工具)
 ├── config.py             # pydantic-settings配置管理
 ├── test_client.py        # 简单MCP客户端示例
 ├── pyproject.toml        # uv项目配置
@@ -304,6 +308,11 @@ uv run ruff check .                  # 代码检查
 | 天气工具从 v7 迁移到 v1 | 返回值结构变化：`temp` → `temperature`，湿度为 0-1 小数；v7 已于 2027-08-01 停服 |
 | `grid_weather_*` 三个工具已移除 | v1 天气本身即 1 公里分辨率，直接使用 `weather_*` |
 | 新增 `alerts_now` | 预警 v7 已于 2026-10-01 停服，改用 weatheralert v1 |
+| 新增 `weather_history` (时光机) | `/v7/historical/weather`，仅接受 LocationID、最近 10 天（不含当天） |
+| 新增 `top_city` | `/geo/v2/city/top` 热门城市 |
+| `weather_daily` 支持 30 天 | 原先客户端截断在 10 天，现已对齐上游 |
+| `weather_daily` 的 `date` 为当地日历日 | 请求默认 `localTime=true`；传 `local_time=false` 可拿 UTC |
+| `MCP_CACHE_TTL=0` 现在真正关闭缓存 | 之前 ttl=0 仍会命中缓存 |
 | `lang` 传入未知值会报错 | 以前会静默回退为英文 |
 | 坐标统一取整到 2 位小数 | 与和风天气要求一致 |
 | HTTP 默认监听 `127.0.0.1` | 需要对外暴露时设置 `MCP_HOST=0.0.0.0` |

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastmcp import Client
@@ -51,9 +52,11 @@ async def test_all_expected_tools_are_registered(client):
         "city_lookup",
         "poi_lookup",
         "poi_range",
+        "top_city",
         "weather_now",
         "weather_daily",
         "weather_hourly",
+        "weather_history",
         "alerts_now",
         "minutely_precipitation",
         "indices_forecast",
@@ -186,6 +189,23 @@ async def test_weather_daily(client, days):
     assert data["daily"][0]["date"]
 
 
+@pytest.mark.parametrize("days", ["15d", "30d"])
+async def test_weather_daily_beyond_ten_days(client, days):
+    # The v1 daily endpoint answers up to 30 days; the client used to clamp at 10.
+    data = await call(client, "weather_daily", location=BEIJING_ID, days=days)
+    assert len(data["daily"]) == int(days.rstrip("d"))
+
+
+async def test_weather_daily_dates_are_local_calendar_days(client):
+    # Beijing is UTC+8: the UTC instant of a local midnight is the previous date.
+    # The default must be the local calendar day.
+    data = await call(client, "weather_daily", location=BEIJING_ID, days="3d")
+    local_today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    first = data["daily"][0]
+    assert first["date"] == local_today
+    assert first["forecastStartTime"].endswith("+08:00")
+
+
 @pytest.mark.parametrize("hours", ["24h", "72h"])
 async def test_weather_hourly(client, hours):
     data = await call(client, "weather_hourly", location=BEIJING_ID, hours=hours)
@@ -196,6 +216,20 @@ async def test_weather_coordinates_are_rounded(client):
     data = await call(client, "weather_now", location="116.41556,39.92687")
     # The rounded value is what is sent upstream and echoed back.
     assert data["location"] == "116.42,39.93"
+
+
+async def test_weather_history(client):
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+    data = await call(client, "weather_history", location_id=BEIJING_ID, date=yesterday)
+    assert data["code"] == "200"
+    assert data["weatherDaily"]["date"]
+    assert data["weatherHourly"]
+
+
+async def test_top_city(client):
+    data = await call(client, "top_city", range="cn", number=3)
+    assert data["code"] == "200"
+    assert len(data["topCityList"]) == 3
 
 
 # --- alerts (new) ------------------------------------------------------------
@@ -215,6 +249,9 @@ async def test_alerts_now_returns_a_well_formed_answer(client):
             "minor",
             "unknown",
         }
+        assert "criteria" in alert
+        assert "responseTypes" in alert
+    assert isinstance(data["attributions"], list)
 
 
 # --- minutely / indices / air ------------------------------------------------
